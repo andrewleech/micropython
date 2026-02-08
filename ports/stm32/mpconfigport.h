@@ -97,6 +97,15 @@
 #define MICROPY_PY_THREAD           (0)
 #endif
 
+#if MICROPY_PY_THREAD
+// FreeRTOS threading backend configuration
+#define MICROPY_PY_THREAD_GIL (1)
+#define MICROPY_MPTHREADPORT_H "extmod/freertos/mpthreadport.h"
+// FreeRTOS-aware delay (declared here to avoid include order issues)
+void mp_freertos_delay_ms(unsigned int ms);
+#define mp_hal_delay_ms mp_freertos_delay_ms
+#endif
+
 // extended modules
 #define MICROPY_PY_OS_INCLUDEFILE   "ports/stm32/modos.c"
 #define MICROPY_PY_OS_DUPTERM       (3)
@@ -290,7 +299,7 @@ typedef long mp_off_t;
 #endif
 
 #ifndef MICROPY_PY_BLUETOOTH_ENABLE_L2CAP_CHANNELS
-#define MICROPY_PY_BLUETOOTH_ENABLE_L2CAP_CHANNELS (MICROPY_BLUETOOTH_NIMBLE)
+#define MICROPY_PY_BLUETOOTH_ENABLE_L2CAP_CHANNELS (MICROPY_BLUETOOTH_NIMBLE || MICROPY_BLUETOOTH_ZEPHYR)
 #endif
 
 // We need an implementation of the log2 function which is not a macro

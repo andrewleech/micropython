@@ -253,14 +253,12 @@ SRC_C += \
 	mphalport.c \
 	msc_disk.c \
 	mpnetworkport.c \
-	mpthreadport.c \
 	irq.c \
 	pendsv.c \
 	systick.c  \
 	powerctrl.c \
 	powerctrlboot.c \
 	rfcore.c \
-	pybthread.c \
 	factoryreset.c \
 	timer.c \
 	led.c \
@@ -312,6 +310,11 @@ SRC_C += \
 	subghz.c \
 	xspi.c \
 	$(wildcard $(BOARD_DIR)/*.c)
+
+# Threading backend - use pybthread when FreeRTOS not enabled
+ifneq ($(MICROPY_PY_THREAD),1)
+SRC_C += mpthreadport.c pybthread.c
+endif
 
 SRC_O += \
 	$(STARTUP_FILE) \
@@ -505,6 +508,15 @@ SRC_C += mpbtstackport.c
 MICROPY_BLUETOOTH_BTSTACK_H4 ?= 1
 endif
 
+ifeq ($(MICROPY_BLUETOOTH_ZEPHYR),1)
+SRC_C += mpzephyrport.c
+# Define STM32 port flag for Zephyr BLE CMSIS header selection
+CFLAGS += -D__ZEPHYR_BLE_STM32_PORT__
+# Enable L2CAP channels (must be passed as CFLAGS for Zephyr sources)
+CFLAGS += -DMICROPY_PY_BLUETOOTH_ENABLE_L2CAP_CHANNELS=1
+include $(TOP)/extmod/zephyr_ble/zephyr_ble.mk
+endif
+
 endif # MICROPY_PY_BLUETOOTH
 
 # Add stm32-specific implementation of libmetal (and optionally OpenAMP's rproc).
@@ -532,6 +544,16 @@ OBJ += $(addprefix $(BUILD)/, $(TINYUSB_SRC_C:.c=.o))
 OBJ += $(addprefix $(BUILD)/, $(SRC_C:.c=.o))
 OBJ += $(addprefix $(BUILD)/, $(SRC_CXX:.cpp=.o))
 OBJ += $(GEN_PINS_SRC:.c=.o)
+ifeq ($(MICROPY_PY_THREAD),1)
+OBJ += $(addprefix $(BUILD)/, $(SRC_FREERTOS_C:.c=.o))
+endif
+
+# Zephyr BLE third-party sources are added to SRC_THIRDPARTY_C by zephyr_ble.mk
+# after extmod.mk has already processed SRC_THIRDPARTY_C into PY_O.
+# Add them explicitly here since they won't be in PY_O.
+ifeq ($(MICROPY_BLUETOOTH_ZEPHYR),1)
+OBJ += $(addprefix $(BUILD)/, $(SRC_THIRDPARTY_C:.c=.o))
+endif
 
 # This file contains performance critical functions so turn up the optimisation
 # level.  It doesn't add much to the code size and improves performance a bit.
@@ -692,7 +714,7 @@ $(BUILD)/firmware-trusted.bin: $(BUILD)/firmware.bin
 	$(STM32_CUBE_PROGRAMMER)/bin/STM32_SigningTool_CLI -bin $^ -nk -of 0x80000000 -t fsbl -o $@ -hv $(STM32_N6_HEADER_VERSION) --align
 
 # List of sources for qstr extraction
-SRC_QSTR += $(SRC_C) $(SRC_CXX) $(SHARED_SRC_C) $(GEN_PINS_SRC)
+SRC_QSTR += $(SRC_C) $(SRC_CXX) $(SHARED_SRC_C) $(GEN_PINS_SRC) $(SRC_FREERTOS_C)
 
 # Making OBJ use an order-only dependency on the generated pins.h file
 # has the side effect of making the pins.h file before we actually compile
