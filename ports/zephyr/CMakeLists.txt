@@ -73,7 +73,7 @@ set(MICROPY_SOURCE_PORT
     machine_spi.c
     machine_pin.c
     machine_timer.c
-    modbluetooth_zephyr.c
+    mpzephyrport_ble.c
     modsocket.c
     modzephyr.c
     modzsensor.c
