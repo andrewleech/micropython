@@ -48,6 +48,40 @@ SECTIONS
         *(.data)           /* .data sections */
         *(.data*)          /* .data* sections */
 
+        /* Zephyr BLE iterable sections (net_buf pools, conn callbacks, GATT
+           services, L2CAP channels). These are consumed by Zephyr's
+           STRUCT_SECTION_FOREACH via the _<type>_list_start/end symbols, which
+           must address an array of the structures in RAM. They are initialised
+           data, so they must live in .data (>RAM AT>FLASH_TEXT) to get a flash
+           load address and be copied by the startup code. A standalone section
+           here would link VMA=LMA=RAM and never be loaded, leaving the pools
+           uninitialised (ble.active() HardFault). The wildcards collect nothing
+           on non-Zephyr-BLE builds. */
+        . = ALIGN(4);
+        _net_buf_pool_list_start = .;
+        KEEP(*(SORT(._net_buf_pool.static.*)));
+        _net_buf_pool_list_end = .;
+
+        . = ALIGN(4);
+        _bt_conn_cb_list_start = .;
+        KEEP(*(SORT(._bt_conn_cb.static.*)));
+        _bt_conn_cb_list_end = .;
+
+        . = ALIGN(4);
+        _bt_gatt_service_static_list_start = .;
+        KEEP(*(SORT(._bt_gatt_service_static.static.*)));
+        _bt_gatt_service_static_list_end = .;
+
+        . = ALIGN(4);
+        _bt_l2cap_fixed_chan_list_start = .;
+        KEEP(*(SORT(._bt_l2cap_fixed_chan.static.*)));
+        _bt_l2cap_fixed_chan_list_end = .;
+
+        . = ALIGN(4);
+        _bt_l2cap_br_fixed_chan_list_start = .;
+        KEEP(*(SORT(._bt_l2cap_br_fixed_chan.static.*)));
+        _bt_l2cap_br_fixed_chan_list_end = .;
+
         . = ALIGN(4);
         _edata = .;        /* define a global symbol at data end; used by startup code in order to initialise the .data section in RAM */
     } >RAM AT>FLASH_TEXT
