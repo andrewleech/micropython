@@ -33,6 +33,7 @@
 #include "py/runtime.h"
 
 MP_DECLARE_CONST_FUN_OBJ_VAR_BETWEEN(mp_os_dupterm_obj);
+MP_DECLARE_CONST_FUN_OBJ_0(mp_os_dupterm_generation_obj);
 
 #if MICROPY_PY_OS_DUPTERM
 bool mp_os_dupterm_is_builtin_stream(mp_const_obj_t stream);

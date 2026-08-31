@@ -25,6 +25,7 @@
 
 import micropython
 from micropython import const
+import os
 import sys
 import asyncio
 import select
@@ -39,9 +40,20 @@ _PYEXEC_RAW_ACTIVE = const(0x400)
 # indefinitely.
 _MAX_READAHEAD = const(256)
 
+# How long the raw-mode read waits before checking whether its input source is
+# still there. Not load-bearing for correctness: os.dupterm_generation() decides
+# that, and this only sets how soon a dead source is noticed. Generous on
+# purpose, so a slow paste (which keeps the generation stable) is unaffected.
+_RAW_POLL_MS = const(500)
+
 # Raw terminal mode: no echo/line-buffering, escape sequences delivered raw.
 # Absent on ports without MICROPY_PY_MICROPYTHON_STDIO_RAW (e.g. non-unix).
 _stdio_raw = getattr(micropython, "stdio_mode_raw", lambda _: None)
+
+# Deactivation counter for the dupterm slots (see os_dupterm.c). Absent on a
+# build without it, in which case the raw loop keeps polling rather than ever
+# concluding its source died: no worse than the unbounded read it replaces.
+_dupterm_generation = getattr(os, "dupterm_generation", lambda: 0)
 
 
 async def _async_exec(coro, s, pending):
@@ -145,10 +157,31 @@ async def task(stop_loop_on_exit=True, persistent=False):
             # raw-paste burst that arrived together with the byte that
             # triggered raw mode) must be drained first, in order, before
             # reading fresh ones from stdin.
+            raw_generation = _dupterm_generation()
             while isinstance(r, int) and r & _PYEXEC_RAW_ACTIVE and not r & _PYEXEC_FORCED_EXIT:
                 if pending:
                     c = pending.pop(0)
                 else:
+                    # Wait for a byte with a bound rather than indefinitely. An
+                    # unbounded read here cannot be interrupted: if the stream
+                    # feeding this raw session is a dupterm slot that dies
+                    # mid-session (a client that disconnects without leaving raw
+                    # mode), no further byte can ever arrive on it, and on a
+                    # single-threaded runtime the whole event loop stops with it.
+                    # Deliberately does not await: yielding inside a raw transfer
+                    # would let a concurrent task's stdout corrupt it, which is
+                    # what feeding input synchronously exists to prevent.
+                    ready = poller.poll(_RAW_POLL_MS)
+                    if _dupterm_generation() != raw_generation:
+                        # The stream feeding this raw session is gone; same
+                        # outcome as the EOF case below. This is checked on
+                        # every pass rather than only when the wait times out,
+                        # because a slot that has just died polls ready (HUP /
+                        # ERR / NVAL) rather than quiet, and the read below
+                        # would then block forever on it.
+                        return
+                    if not ready:
+                        continue
                     try:
                         ch = sys.stdin.read(1)
                     except UnicodeError:

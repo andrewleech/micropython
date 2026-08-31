@@ -38,6 +38,21 @@
 
 #include "shared/runtime/interrupt_char.h"
 
+// Bumped when a dupterm slot is torn down, and also when one is seen dead during
+// a poll (it can be dead while still attached, since nothing has read it yet).
+// Python code that is
+// blocked reading stdin cannot otherwise tell "my input source went away" from
+// "no byte has arrived yet": once a slot is deactivated its entry is already
+// NULL and nothing reports that it ever existed. Snapshot this before a
+// blocking read and compare afterwards to answer that definitively. Monotonic
+// and never reset, so a wrap is the only ambiguity and it takes 2^32 tear-downs.
+static uint32_t dupterm_generation = 0;
+
+static mp_obj_t mp_os_dupterm_generation(void) {
+    return mp_obj_new_int_from_uint(dupterm_generation);
+}
+MP_DEFINE_CONST_FUN_OBJ_0(mp_os_dupterm_generation_obj, mp_os_dupterm_generation);
+
 void mp_os_deactivate(size_t dupterm_idx, const char *msg, mp_obj_t exc) {
     mp_obj_t term = MP_STATE_VM(dupterm_objs[dupterm_idx]);
     MP_STATE_VM(dupterm_objs[dupterm_idx]) = MP_OBJ_NULL;
@@ -49,6 +64,9 @@ void mp_os_deactivate(size_t dupterm_idx, const char *msg, mp_obj_t exc) {
         // Dupterm was already closed.
         return;
     }
+    // A slot really went away; publish that before closing the stream, so a
+    // reader that wakes during the close already sees the new generation.
+    ++dupterm_generation;
     nlr_buf_t nlr;
     if (nlr_push(&nlr) == 0) {
         mp_stream_close(term);
@@ -90,6 +108,11 @@ uintptr_t mp_os_dupterm_poll(uintptr_t poll_flags) {
                 // Closed/errored slot has no readable byte; don't let it mark stdin
                 // ready (would block a poll-driven reader like asyncio.arepl).
                 ret &= ~(MP_STREAM_POLL_RD | MP_STREAM_POLL_HUP | MP_STREAM_POLL_ERR | MP_STREAM_POLL_NVAL);
+                // Masking it here is what makes a dead slot invisible: a poll-driven
+                // reader then waits forever on a source that can never deliver, and
+                // nothing reads or writes it, so it is never deactivated either.
+                // Publish the fact so such a reader can notice and give up.
+                ++dupterm_generation;
             }
             poll_flags_out |= ret;
             if (poll_flags_out == poll_flags) {
