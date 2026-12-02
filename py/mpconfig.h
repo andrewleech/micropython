@@ -1980,6 +1980,12 @@ typedef time_t mp_timestamp_t;
 #define MICROPY_PY_ASYNCIO (MICROPY_CONFIG_ROM_LEVEL_AT_LEAST_EXTRA_FEATURES)
 #endif
 
+// Whether asyncio tasks have a priority level (high, normal, low) and the
+// C module provides PrioTaskQueue, a task queue with one heap per level.
+#ifndef MICROPY_PY_ASYNCIO_PRIORITY
+#define MICROPY_PY_ASYNCIO_PRIORITY (0)
+#endif
+
 #ifndef MICROPY_PY_ASYNCIO_TASK_QUEUE_PUSH_CALLBACK
 #define MICROPY_PY_ASYNCIO_TASK_QUEUE_PUSH_CALLBACK (0)
 #endif
