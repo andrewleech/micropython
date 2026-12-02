@@ -1,0 +1,5 @@
+event next task after trigger: H
+lock next task after trigger: H
+flag next task after trigger: H
+task next task after trigger: H
+sleep N H
