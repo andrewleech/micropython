@@ -620,6 +620,9 @@ soft_reset:
 
     // MicroPython init
     mp_init();
+    #if MICROPY_HW_ENABLE_EVENT_SOURCE
+    mp_hal_event_reset();
+    #endif
 
     // Initialise low-level sub-systems.  Here we need to very basic things like
     // zeroing out memory and resetting any of the sub-systems.  Following this
