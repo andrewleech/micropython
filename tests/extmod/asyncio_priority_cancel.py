@@ -14,9 +14,11 @@ LEVELS = (asyncio.HIGH, asyncio.NORMAL, asyncio.LOW)
 NAMES = "HNL"
 
 
-async def task(log, name, wait=None):
+async def task(log, name, wait=None, started=None):
     try:
         log.append(name + " start")
+        if started is not None:
+            started.set()
         if wait is None:
             await asyncio.sleep_ms(0)
         else:
@@ -25,6 +27,13 @@ async def task(log, name, wait=None):
     except asyncio.CancelledError:
         log.append(name + " cancelled")
         raise
+
+
+async def wait_cancelled(t):
+    try:
+        await t
+    except asyncio.CancelledError:
+        pass
 
 
 async def main():
@@ -38,31 +47,42 @@ async def main():
     ]
     for t in ts[1::2]:
         t.cancel()
-    await asyncio.sleep_ms(5)
+    await ts[0]
     print(*log, sep="\n")
 
     # Cancel tasks that sleep, one per level.
     log = []
+    started = asyncio.Event()
     ts = [
-        asyncio.create_task(task(log, NAMES[p], lambda: asyncio.sleep_ms(60)), priority=LEVELS[p])
+        asyncio.create_task(
+            task(log, NAMES[p], lambda: asyncio.sleep_ms(10000), started if p == 2 else None),
+            priority=LEVELS[p],
+        )
         for p in (2, 1, 0)
     ]
-    await asyncio.sleep_ms(5)
-    for t in ts[::2]:
+    await started.wait()
+    for t in ts:
         t.cancel()
-    await asyncio.sleep_ms(120)
+    for t in ts:
+        await wait_cancelled(t)
     print(*log, sep="\n")
 
     # Cancel tasks that wait for an Event, and one that the Event has already
     # woken but that has not run yet.
     log = []
     e = asyncio.Event()
-    ts = [asyncio.create_task(task(log, NAMES[p], e.wait), priority=LEVELS[p]) for p in (2, 1, 0)]
-    await asyncio.sleep_ms(5)
+    started = asyncio.Event()
+    ts = [
+        asyncio.create_task(
+            task(log, NAMES[p], e.wait, started if p == 2 else None), priority=LEVELS[p]
+        )
+        for p in (2, 1, 0)
+    ]
+    await started.wait()
     ts[0].cancel()
     e.set()
     ts[1].cancel()
-    await asyncio.sleep_ms(5)
+    await wait_cancelled(ts[0])
     print(*log, sep="\n")
 
     # The queue still works for new tasks at every level.
