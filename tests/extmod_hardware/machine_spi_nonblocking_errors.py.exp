@@ -1,0 +1,10 @@
+deinit in flight
+close discards capture
+close in flight
+irq disabled idle
+irq disabled busy
+cancel_read keeps write
+init waits for transfer
+init blocked by capture
+argument errors
+16-bit odd lengths

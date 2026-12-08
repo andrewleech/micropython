@@ -95,6 +95,19 @@ static mp_obj_t pyb_spi_init_helper(const pyb_spi_obj_t *self, size_t n_args, co
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(n_args, pos_args, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
 
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+    mp_int_t crc_value = args[10].u_obj == mp_const_none ? 0 : mp_obj_get_int(args[10].u_obj);
+    int nb_error = spi_nb_legacy_enter(self->spi, 1000);
+    if (nb_error) {
+        mp_raise_OSError(nb_error);
+    }
+    nb_error = spi_nb_reconfigure(self->spi);
+    if (nb_error) {
+        spi_nb_legacy_leave(self->spi);
+        mp_raise_OSError(nb_error);
+    }
+    #endif
+
     // set the SPI configuration values
     SPI_InitTypeDef *init = &self->spi->spi->Init;
     init->Mode = args[0].u_int;
@@ -110,11 +123,18 @@ static mp_obj_t pyb_spi_init_helper(const pyb_spi_obj_t *self, size_t n_args, co
         init->CRCPolynomial = 0;
     } else {
         init->CRCCalculation = SPI_CRCCALCULATION_ENABLE;
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+        init->CRCPolynomial = crc_value;
+        #else
         init->CRCPolynomial = mp_obj_get_int(args[10].u_obj);
+        #endif
     }
 
     // init the SPI bus
     int ret = spi_init(self->spi, init->NSS != SPI_NSS_SOFT);
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+    spi_nb_legacy_leave(self->spi);
+    #endif
     if (ret != 0) {
         mp_raise_OSError(-ret);
     }

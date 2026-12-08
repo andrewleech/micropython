@@ -30,6 +30,10 @@
 #include "py/runtime.h"
 #include "py/binary.h"
 
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING && !MICROPY_ENABLE_DYNRUNTIME
+#include "extmod/modmachine.h"
+#endif
+
 #if MICROPY_PY_FRAMEBUF
 
 #include "extmod/font_petme128_8x8.h"
@@ -44,6 +48,16 @@ typedef struct _mp_obj_framebuf_t {
 
 #if !MICROPY_ENABLE_DYNRUNTIME
 static const mp_obj_type_t mp_type_framebuf;
+#endif
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING && !MICROPY_ENABLE_DYNRUNTIME
+mp_obj_t mp_framebuf_get_buffer_owner(mp_obj_t obj) {
+    mp_obj_t framebuf = mp_obj_cast_to_native_base(obj, MP_OBJ_FROM_PTR(&mp_type_framebuf));
+    if (framebuf == MP_OBJ_NULL) {
+        return MP_OBJ_NULL;
+    }
+    return ((mp_obj_framebuf_t *)MP_OBJ_TO_PTR(framebuf))->buf_obj;
+}
 #endif
 
 typedef void (*setpixel_t)(const mp_obj_framebuf_t *, unsigned int, unsigned int, uint32_t);
