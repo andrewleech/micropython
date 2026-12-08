@@ -29,14 +29,14 @@
 
 #include "py/runtime.h"
 
-#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING || MICROPY_PY_MACHINE_I2C_NONBLOCKING
 #include "py/gc.h"
 #include "py/objarray.h"
 #include "py/objstr.h"
 #include "extmod/modmachine.h"
 #include "shared/runtime/mpirq.h"
 
-// Generic non-blocking glue, independent of the bus type.
+// Shared by the SPI and I2C non-blocking paths.
 bool mp_machine_nb_owned(mp_obj_t obj, bool writable) {
     const mp_obj_type_t *type = mp_obj_get_type(obj);
     if (!writable && (type == &mp_type_bytes || type == &mp_type_str)) {
@@ -70,7 +70,8 @@ bool mp_machine_nb_owned(mp_obj_t obj, bool writable) {
 }
 
 static mp_obj_t machine_nb_setblocking(mp_obj_t self_in, mp_obj_t flag) {
-    // The protocol struct starts with mp_stream_p_t; the soft class leaves its ioctl NULL.
+    // SPI and I2C protocol structs both start with mp_stream_p_t; the soft classes leave
+    // its ioctl NULL.
     const mp_stream_p_t *stream = MP_OBJ_TYPE_GET_SLOT(mp_obj_get_type(self_in), protocol);
     bool blocking = mp_obj_is_true(flag);
     if (stream->ioctl == NULL) {
