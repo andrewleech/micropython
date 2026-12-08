@@ -41,6 +41,7 @@
 
 #if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
 
+#include <assert.h>
 #include <string.h>
 #include <poll.h>
 
@@ -66,19 +67,29 @@
 typedef struct _poll_obj_t {
     mp_obj_t obj;
     mp_uint_t (*ioctl)(mp_obj_t obj, mp_uint_t request, uintptr_t arg, int *errcode);
-    #if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
-    // If the pollable object has an associated file descriptor, then pollfd points to an entry
-    // in poll_set_t::pollfds, and the events/revents fields for this object are stored in the
-    // pollfd entry (and the nonfd_* members are unused).
-    // Otherwise the object is a non-file-descriptor object and pollfd==NULL, and the events/
-    // revents fields are stored in the nonfd_* members (which are named as such so that code
-    // doesn't accidentally mix the use of these members when this optimisation is used).
-    struct pollfd *pollfd;
-    uint16_t nonfd_events;
-    uint16_t nonfd_revents;
+
+    // Requested events and readiness resolved from the fd or the stream ioctl.
+    #if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS && !MICROPY_PY_SELECT_EVENT_SOURCE
+    uint16_t events;
+    uint16_t revents;
     #else
     mp_uint_t events;
     mp_uint_t revents;
+    #endif
+
+    #if MICROPY_PY_SELECT_EVENT_SOURCE && !MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
+    uint8_t event_flags;
+    #endif
+
+    #if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
+    // The fd is either the readiness source or a wake source for the stream ioctl.
+    struct pollfd *pollfd;
+
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    // Wake-source properties supplied at registration.
+    uint16_t event_fd_events;
+    uint8_t event_flags;
+    #endif
     #endif
 } poll_obj_t;
 
@@ -93,54 +104,174 @@ typedef struct _poll_set_t {
     unsigned short max_used; // maximum number of used entries in pollfds
     unsigned short used; // actual number of used entries in pollfds
     struct pollfd *pollfds;
+
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    // Each poll set independently observes signal raises.
+    uint32_t signal_seen;
+
+    // Signal sources, and those without a pollfd.
+    unsigned short n_signal;
+    unsigned short n_signal_nofd;
+    #endif
+    #endif
+    #if MICROPY_PY_SELECT_EVENT_SOURCE && !MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
+    uint32_t signal_seen;
     #endif
 } poll_set_t;
 
 static void poll_set_init(poll_set_t *poll_set, size_t n) {
     mp_map_init(&poll_set->map, n);
     #if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    // Reserve the first pollfd for the wake event.
+    poll_set->alloc = 1;
+    poll_set->max_used = 1;
+    poll_set->used = 1;
+    poll_set->pollfds = m_new(struct pollfd, 1);
+    poll_set->pollfds[0].fd = -1;
+    poll_set->pollfds[0].events = POLLIN;
+    poll_set->pollfds[0].revents = 0;
+    // Ignore signals raised before this set existed.
+    poll_set->signal_seen = MICROPY_EVENT_SIGNAL_COUNT_GET();
+    poll_set->n_signal = 0;
+    poll_set->n_signal_nofd = 0;
+    #else
     poll_set->alloc = 0;
     poll_set->max_used = 0;
     poll_set->used = 0;
     poll_set->pollfds = NULL;
     #endif
+    #endif
+    #if MICROPY_PY_SELECT_EVENT_SOURCE && !MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
+    poll_set->signal_seen = MICROPY_EVENT_SIGNAL_COUNT_GET();
+    #endif
 }
 
 #if MICROPY_PY_SELECT_SELECT
 static void poll_set_deinit(poll_set_t *poll_set) {
+    #if MICROPY_PY_SELECT_EVENT_SOURCE && !MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
+    for (mp_uint_t i = 0; i < poll_set->map.alloc; ++i) {
+        if (mp_map_slot_is_filled(&poll_set->map, i)) {
+            poll_obj_t *poll_obj = MP_OBJ_TO_PTR(poll_set->map.table[i].value);
+            if (poll_obj->event_flags & MP_STREAM_EVENT_SOURCE_SIGNAL) {
+                mp_stream_event_source_t source = {
+                    .cb = NULL, .ctx = NULL, .events = 0, .op = MP_STREAM_EVENT_OP_UNREGISTER,
+                    .fd = -1, .fd_events = 0, .flags = 0,
+                };
+                int errcode;
+                poll_obj->ioctl(poll_obj->obj, MP_STREAM_SET_EVENT_SOURCE, (uintptr_t)&source, &errcode);
+            }
+        }
+    }
+    #endif
     mp_map_deinit(&poll_set->map);
+}
+#endif
+
+#if MICROPY_PY_SELECT_EVENT_SOURCE && !MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
+static void poll_signal_cb(void *ctx) {
+    (void)ctx;
+    mp_event_signal();
 }
 #endif
 
 #if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
 
 static mp_uint_t poll_obj_get_events(poll_obj_t *poll_obj) {
-    assert(poll_obj->pollfd == NULL);
-    return poll_obj->nonfd_events;
+    return poll_obj->events;
+}
+
+// Whether the fd, rather than the stream ioctl, determines readiness.
+static bool poll_obj_fd_is_readiness(poll_obj_t *poll_obj) {
+    if (poll_obj->pollfd == NULL) {
+        return false;
+    }
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    if (poll_obj->event_flags != 0) {
+        return (poll_obj->event_flags & MP_STREAM_EVENT_FD_IS_READINESS) != 0;
+    }
+    #endif
+    // Without event-source metadata, an fd determines readiness.
+    return true;
+}
+
+// A composed stream supplies its fd direction; a zero mask disarms it.
+static mp_uint_t poll_obj_fd_level_events(poll_obj_t *poll_obj, mp_uint_t events) {
+    if (poll_obj_fd_is_readiness(poll_obj)) {
+        return events;
+    }
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    return events == 0 ? 0 : poll_obj->event_fd_events;
+    #else
+    return events;
+    #endif
 }
 
 static void poll_obj_set_events(poll_obj_t *poll_obj, mp_uint_t events) {
+    poll_obj->events = events;
     if (poll_obj->pollfd != NULL) {
-        poll_obj->pollfd->events = events;
-    } else {
-        poll_obj->nonfd_events = events;
+        poll_obj->pollfd->events = poll_obj_fd_level_events(poll_obj, events);
     }
 }
 
-static mp_uint_t poll_obj_get_revents(poll_obj_t *poll_obj) {
-    if (poll_obj->pollfd != NULL) {
-        return poll_obj->pollfd->revents;
-    } else {
-        return poll_obj->nonfd_revents;
+#if MICROPY_PY_SELECT_EVENT_SOURCE
+// An fd-authoritative stream does not need the signal wake path.
+static bool poll_obj_counts_as_signal(poll_obj_t *poll_obj) {
+    return (poll_obj->event_flags & MP_STREAM_EVENT_SOURCE_SIGNAL) != 0
+           && (poll_obj->event_flags & MP_STREAM_EVENT_FD_IS_READINESS) == 0;
+}
+#endif
+
+// Query streams when their fd or signal fires, or on every pass if they have no fd.
+static bool poll_obj_should_be_asked(poll_obj_t *poll_obj, bool signalled) {
+    if (poll_obj->pollfd == NULL) {
+        return true;
     }
+    if (poll_obj->pollfd->revents != 0) {
+        return true;
+    }
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    if (signalled && (poll_obj->event_flags & MP_STREAM_EVENT_SOURCE_SIGNAL) != 0) {
+        return true;
+    }
+    #else
+    (void)signalled;
+    #endif
+    return false;
+}
+
+#if MICROPY_PY_SELECT_EVENT_SOURCE
+// Observe a signal without consuming it before the next pre-block check.
+static bool poll_set_peek_signal(poll_set_t *poll_set) {
+    return MICROPY_EVENT_SIGNAL_COUNT_GET() != poll_set->signal_seen;
+}
+
+// Refresh the snapshot only when its result drives a pre-block readiness check.
+static bool poll_set_take_signal(poll_set_t *poll_set) {
+    uint32_t seen = MICROPY_EVENT_SIGNAL_COUNT_GET();
+    bool moved = seen != poll_set->signal_seen;
+    poll_set->signal_seen = seen;
+    return moved;
+}
+
+// Every signal source wakes all poll sets.
+static void poll_signal_cb(void *ctx) {
+    (void)ctx;
+    mp_event_signal();
+}
+#endif
+
+static mp_uint_t poll_obj_get_revents(poll_obj_t *poll_obj) {
+    if (poll_obj_fd_is_readiness(poll_obj)) {
+        return poll_obj->pollfd->revents;
+    }
+    return poll_obj->revents;
 }
 
 static void poll_obj_set_revents(poll_obj_t *poll_obj, mp_uint_t revents) {
-    if (poll_obj->pollfd != NULL) {
-        poll_obj->pollfd->revents = revents;
-    } else {
-        poll_obj->nonfd_revents = revents;
-    }
+    // Always the resolved-readiness field, never pollfd->revents: that storage belongs to
+    // poll() alone, so a subsequent poll() call can never overwrite a value set here.
+    poll_obj->revents = revents;
 }
 
 // How much (in pollfds) to grow the allocation for poll_set->pollfds by.
@@ -198,7 +329,16 @@ static struct pollfd *poll_set_add_fd(poll_set_t *poll_set, int fd) {
         free_slot = &poll_set->pollfds[poll_set->max_used++];
     } else {
         // There should be a free slot below max_used.
-        for (unsigned int i = 0; i < poll_set->max_used; ++i) {
+        #if MICROPY_PY_SELECT_EVENT_SOURCE
+        // Start at 1: pollfds[0] is the reserved wake-event slot (see poll_set_init), which
+        // sits at fd == -1 whenever the wake event is momentarily unavailable, e.g. before
+        // the first poll() call in this set or while gated off between iterations. Scanning
+        // from 0 would read that as a free slot and hand the reservation to this object.
+        unsigned int start = 1;
+        #else
+        unsigned int start = 0;
+        #endif
+        for (unsigned int i = start; i < poll_set->max_used; ++i) {
             struct pollfd *slot = &poll_set->pollfds[i];
             if (slot->fd == -1) {
                 free_slot = slot;
@@ -214,8 +354,33 @@ static struct pollfd *poll_set_add_fd(poll_set_t *poll_set, int fd) {
     return free_slot;
 }
 
-static inline bool poll_set_all_are_fds(poll_set_t *poll_set) {
+#if MICROPY_PY_SELECT_EVENT_SOURCE
+// A deadline wait needs a wake token that another thread cannot consume.
+static bool poll_set_signal_wake_is_reliable(void) {
+    #if MICROPY_HAL_WAKE_OBJ_HAS_POSIX_FD
+    return true;
+    #elif MICROPY_HAL_WAKE_EVENT_HAS_POSIX_FD
+    return mp_sched_thread_can_run_callbacks() && mp_hal_wake_event_fd() >= 0;
+    #else
+    // Without a wake descriptor, signal sources need periodic polling.
+    return false;
+    #endif
+}
+#endif
+
+// Block to the deadline only if every entry has a reliable wake source.
+// Composed entries are checked before blocking to catch already-buffered data.
+static bool poll_set_all_have_wake_sources(poll_set_t *poll_set) {
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    assert(poll_set->n_signal_nofd <= poll_set->n_signal && poll_set->n_signal <= poll_set->map.used);
+    // Exclude the reserved wake fd and count fd-less signal sources.
+    if (poll_set->map.used != (mp_uint_t)(poll_set->used - 1) + poll_set->n_signal_nofd) {
+        return false;
+    }
+    return poll_set->n_signal == 0 || poll_set_signal_wake_is_reliable();
+    #else
     return poll_set->map.used == poll_set->used;
+    #endif
 }
 
 #else
@@ -253,6 +418,10 @@ static void poll_set_add_obj(poll_set_t *poll_set, const mp_obj_t *obj, mp_uint_
 
             #if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
             int fd = -1;
+            #if MICROPY_PY_SELECT_EVENT_SOURCE
+            poll_obj->event_fd_events = 0;
+            poll_obj->event_flags = 0;
+            #endif
             if (mp_obj_is_int(obj[i])) {
                 // A file descriptor integer passed in as the object, so use it directly.
                 fd = mp_obj_get_int(obj[i]);
@@ -269,6 +438,38 @@ static void poll_set_add_obj(poll_set_t *poll_set, const mp_obj_t *obj, mp_uint_
                 if (res != MP_STREAM_ERROR) {
                     fd = res;
                 }
+                #if MICROPY_PY_SELECT_EVENT_SOURCE
+                // Probe once at registration. Unknown ioctls may raise, but resource
+                // failures and asynchronous exceptions must propagate.
+                mp_stream_event_source_t source = {
+                    .cb = poll_signal_cb, .ctx = NULL, .events = events, .op = MP_STREAM_EVENT_OP_REGISTER,
+                    .fd = -1, .fd_events = 0, .flags = 0,
+                };
+                nlr_buf_t nlr;
+                if (nlr_push(&nlr) == 0) {
+                    mp_uint_t source_res = stream_p->ioctl(obj[i], MP_STREAM_SET_EVENT_SOURCE, (uintptr_t)&source, &err);
+                    if (source_res != MP_STREAM_ERROR) {
+                        poll_obj->event_fd_events = source.fd_events;
+                        poll_obj->event_flags = source.flags;
+                        if ((source.flags & MP_STREAM_EVENT_SOURCE_FD) != 0 && source.fd >= 0) {
+                            // The Register cadence's own answer for which fd is a wake
+                            // source is authoritative over the plain GET_FILENO probe
+                            // above: a driver may answer GET_FILENO with a fd that is not
+                            // the one its wake events arrive on (e.g. a control fd
+                            // distinct from a data fd), and only this ioctl knows which
+                            // one to give poll() a stake in.
+                            fd = source.fd;
+                        }
+                    }
+                    nlr_pop();
+                } else {
+                    mp_obj_t exc = MP_OBJ_FROM_PTR(nlr.ret_val);
+                    if (mp_obj_exception_match(exc, MP_OBJ_FROM_PTR(&mp_type_MemoryError))
+                        || !mp_obj_exception_match(exc, MP_OBJ_FROM_PTR(&mp_type_Exception))) {
+                        nlr_jump(nlr.ret_val);
+                    }
+                }
+                #endif
             }
             if (fd >= 0) {
                 // Make room in pollfds now, so adding the fd below can't fail.
@@ -277,6 +478,27 @@ static void poll_set_add_obj(poll_set_t *poll_set, const mp_obj_t *obj, mp_uint_
             #else
             const mp_stream_p_t *stream_p = mp_get_stream_raise(obj[i], MP_STREAM_OP_IOCTL);
             poll_obj->ioctl = stream_p->ioctl;
+            #if MICROPY_PY_SELECT_EVENT_SOURCE
+            poll_obj->event_flags = 0;
+            int err;
+            mp_stream_event_source_t source = {
+                .cb = poll_signal_cb, .ctx = NULL, .events = events, .op = MP_STREAM_EVENT_OP_REGISTER,
+                .fd = -1, .fd_events = 0, .flags = 0,
+            };
+            nlr_buf_t nlr;
+            if (nlr_push(&nlr) == 0) {
+                if (stream_p->ioctl(obj[i], MP_STREAM_SET_EVENT_SOURCE, (uintptr_t)&source, &err) != MP_STREAM_ERROR) {
+                    poll_obj->event_flags = source.flags;
+                }
+                nlr_pop();
+            } else {
+                mp_obj_t exc = MP_OBJ_FROM_PTR(nlr.ret_val);
+                if (mp_obj_exception_match(exc, MP_OBJ_FROM_PTR(&mp_type_MemoryError))
+                    || !mp_obj_exception_match(exc, MP_OBJ_FROM_PTR(&mp_type_Exception))) {
+                    nlr_jump(nlr.ret_val);
+                }
+            }
+            #endif
             #endif
 
             elem = mp_map_lookup(&poll_set->map, key, MP_MAP_LOOKUP_ADD_IF_NOT_FOUND);
@@ -285,10 +507,26 @@ static void poll_set_add_obj(poll_set_t *poll_set, const mp_obj_t *obj, mp_uint_
             if (fd >= 0) {
                 // Object has a file descriptor so add it to pollfds.
                 poll_obj->pollfd = poll_set_add_fd(poll_set, fd);
+                #if MICROPY_PY_SELECT_EVENT_SOURCE
+                if (!poll_obj_fd_is_readiness(poll_obj)) {
+                    // Composed entry: this fd is a wake source only, not authoritative for
+                    // readiness, so its own declared fd_events, not the caller's requested
+                    // mask below, decides what kernel activity should end a poll() block.
+                    poll_obj->pollfd->events = poll_obj_fd_level_events(poll_obj, poll_obj->events);
+                }
+                #endif
             } else {
                 // Object doesn't have a file descriptor.
                 poll_obj->pollfd = NULL;
             }
+            #if MICROPY_PY_SELECT_EVENT_SOURCE
+            if (poll_obj_counts_as_signal(poll_obj)) {
+                poll_set->n_signal++;
+                if (poll_obj->pollfd == NULL) {
+                    poll_set->n_signal_nofd++;
+                }
+            }
+            #endif
             #endif
 
             poll_obj_set_events(poll_obj, events);
@@ -309,8 +547,15 @@ static void poll_set_add_obj(poll_set_t *poll_set, const mp_obj_t *obj, mp_uint_
     }
 }
 
-// For each object in the poll set, poll it once.
-static mp_uint_t poll_set_poll_once(poll_set_t *poll_set, size_t *rwx_num) {
+#if !MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
+// For each object in the poll set, poll it once. Only used by the non-POSIX wait loop
+// below; the POSIX-optimised path resolves readiness via poll_set_resolve_readiness()
+// instead, which additionally accounts for objects with a wake-source-only fd.
+static mp_uint_t poll_set_poll_once(poll_set_t *poll_set, size_t *rwx_num
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    , bool ask_signalled
+    #endif
+    ) {
     mp_uint_t n_ready = 0;
     for (mp_uint_t i = 0; i < poll_set->map.alloc; ++i) {
         if (!mp_map_slot_is_filled(&poll_set->map, i)) {
@@ -318,10 +563,9 @@ static mp_uint_t poll_set_poll_once(poll_set_t *poll_set, size_t *rwx_num) {
         }
 
         poll_obj_t *poll_obj = MP_OBJ_TO_PTR(poll_set->map.table[i].value);
-
-        #if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
-        if (poll_obj->pollfd != NULL) {
-            // Object has file descriptor so will be polled separately by poll().
+        #if MICROPY_PY_SELECT_EVENT_SOURCE
+        if ((poll_obj->event_flags & (MP_STREAM_EVENT_SOURCE_SIGNAL | MP_STREAM_EVENT_SOURCE_FD))
+            == MP_STREAM_EVENT_SOURCE_SIGNAL && !ask_signalled) {
             continue;
         }
         #endif
@@ -357,6 +601,181 @@ static mp_uint_t poll_set_poll_once(poll_set_t *poll_set, size_t *rwx_num) {
     }
     return n_ready;
 }
+#endif // !MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
+
+#if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS && MICROPY_PY_SELECT_EVENT_SOURCE
+// The Refresh cadence (py/stream.h): re-queries fd_events for every entry that declared
+// FD_DYNAMIC, immediately before the poll() call that can block on it. Only fd_events is
+// consulted; cb/ctx are never touched here, per the ioctl's Refresh contract. Writes
+// pollfd->events only when the direction actually changed, matching libev/libuv/Zephyr,
+// since FD_DYNAMIC re-queries every cycle and the answer is usually identical.
+static void poll_set_refresh_fd_events(poll_set_t *poll_set) {
+    for (mp_uint_t i = 0; i < poll_set->map.alloc; ++i) {
+        if (!mp_map_slot_is_filled(&poll_set->map, i)) {
+            continue;
+        }
+
+        poll_obj_t *poll_obj = MP_OBJ_TO_PTR(poll_set->map.table[i].value);
+        if (poll_obj->pollfd == NULL || !(poll_obj->event_flags & MP_STREAM_EVENT_FD_DYNAMIC)) {
+            continue;
+        }
+        if (poll_obj->events == 0) {
+            // Disarmed, so do not ask: a driver is entitled to keep naming a direction
+            // regardless of what it was asked with (modtls_mbedtls.c latches a poll_mask
+            // across calls), and honouring that here would re-arm the descriptor behind
+            // poll_obj_set_events()'s back.
+            poll_obj->pollfd->events = 0;
+            continue;
+        }
+
+        mp_stream_event_source_t source = {
+            .cb = NULL, .ctx = NULL, .events = poll_obj->events, .op = MP_STREAM_EVENT_OP_REFRESH,
+            .fd = -1, .fd_events = 0, .flags = 0,
+        };
+        int errcode;
+        mp_uint_t res = poll_obj->ioctl(poll_obj->obj, MP_STREAM_SET_EVENT_SOURCE, (uintptr_t)&source, &errcode);
+        if (res != MP_STREAM_ERROR && poll_obj->pollfd->events != source.fd_events) {
+            poll_obj->pollfd->events = source.fd_events;
+        }
+    }
+}
+#endif
+
+#if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS && MICROPY_PY_SELECT_EVENT_SOURCE
+// Clears every registered entry's resolved readiness back to "nothing known yet this
+// call". Called once, before the pre-block ask below has a chance to return without ever
+// running poll(): without this, an entry whose readiness this call never touches before
+// that early return (a fd_is_readiness entry, resolved only by the poll() syscall further
+// down this same loop and so not yet run this call, or a fd-less entry that
+// poll_set_resolve_pre_block() below does not ask) would still carry whatever non-zero
+// value poll() left in it from a previous, unrelated call to this same poll set. The
+// caller then walks every registered entry and collects every non-zero one into a list
+// sized for the n_ready this function returned, so a stale non-zero here is a mismatched
+// count, not just a wrong answer; one entry too many for the list's allocation.
+static void poll_set_reset_revents(poll_set_t *poll_set) {
+    for (mp_uint_t i = 0; i < poll_set->map.alloc; ++i) {
+        if (!mp_map_slot_is_filled(&poll_set->map, i)) {
+            continue;
+        }
+        poll_obj_t *poll_obj = MP_OBJ_TO_PTR(poll_set->map.table[i].value);
+        if (poll_obj->pollfd != NULL) {
+            poll_obj->pollfd->revents = 0;
+        }
+        poll_obj_set_revents(poll_obj, 0);
+    }
+}
+
+// Ask every non-fd-authoritative entry that needs it before
+// poll_set_poll_until_ready_or_timeout() computes its first timeout, not only after poll()
+// returns. Two cadences share this function because they are asked here for two different
+// reasons, and an entry may qualify for either or both:
+//
+// - A composed entry (fd-backed but not fd-authoritative, e.g. SSL) is asked once,
+//   unconditionally, on `first_pass`. Its readiness can only change as the result of this
+//   loop's own ioctl call, never spontaneously, so the one thing this ask has to catch is
+//   readiness left over from before this call began (e.g. a TLS record larger than the
+//   caller's last read() left a remainder decrypted-but-unread), which has no fd signal to
+//   filter on. Nothing changes for it between one pass and the next beyond what its own fd
+//   firing already reports, so `first_pass` is enough; asking it again on `signalled` would
+//   just be extra ioctls for an answer poll_set_resolve_readiness() already has.
+// - A SOURCE_SIGNAL entry (fd-backed or not) is asked on `first_pass`, for the same
+//   leftover-readiness reason, and again whenever `signalled` is true. Its readiness can
+//   change from an ISR or another thread at any point, including while this loop is
+//   between passes running scheduled callbacks; the intervening work can drain the wake
+//   token that would otherwise have carried news of the raise (mp_hal_wake_event_wait_tv()
+//   is a counting drain, not one this loop controls), so the counter checked via
+//   `signalled` is the only thing left that still catches it.
+//
+// See poll_set_all_have_wake_sources()'s doc comment for why the composed-entry ask in particular
+// has to happen before the deadline-sleep gate is consulted.
+static mp_uint_t poll_set_resolve_pre_block(poll_set_t *poll_set, bool first_pass, bool signalled) {
+    mp_uint_t n_ready = 0;
+    for (mp_uint_t i = 0; i < poll_set->map.alloc; ++i) {
+        if (!mp_map_slot_is_filled(&poll_set->map, i)) {
+            continue;
+        }
+        poll_obj_t *poll_obj = MP_OBJ_TO_PTR(poll_set->map.table[i].value);
+        if (poll_obj_fd_is_readiness(poll_obj)) {
+            continue;
+        }
+        bool is_signal = (poll_obj->event_flags & MP_STREAM_EVENT_SOURCE_SIGNAL) != 0;
+        bool composed_fd = poll_obj->pollfd != NULL;
+        if (!((composed_fd && first_pass) || (is_signal && (first_pass || signalled)))) {
+            continue;
+        }
+        int errcode;
+        mp_int_t ret = poll_obj->ioctl(poll_obj->obj, MP_STREAM_POLL, poll_obj_get_events(poll_obj), &errcode);
+        if (ret == -1) {
+            mp_raise_OSError(errcode);
+        }
+        poll_obj_set_revents(poll_obj, ret);
+        if (poll_obj->revents != 0) {
+            n_ready += 1;
+        }
+    }
+    return n_ready;
+}
+#endif
+
+#if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
+// Resolve readiness for every entry in the poll set from whichever source is authoritative
+// for it, called once poll() has produced fresh kernel state for every fd in the set. Each
+// entry takes its readiness from exactly one place, decided by poll_obj_fd_is_readiness():
+// a plain read of pollfd->revents (cheap, never filtered), or its own MP_STREAM_POLL ioctl,
+// filtered by poll_obj_should_be_asked() so a wake-source-only fd is asked exactly when its
+// own fd fired, or a SOURCE_SIGNAL entry is asked exactly when it declared or its fd fired.
+// An entry with no fd at all is always asked: poll_obj_should_be_asked() returns true
+// unconditionally for it, since it has no fd signal to filter on and no other caller ever
+// asks it first (poll_set_resolve_pre_block() above skips a fd-less non-signal entry).
+static mp_uint_t poll_set_resolve_readiness(poll_set_t *poll_set) {
+    mp_uint_t n_ready = 0;
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    // Peek, not take: this call runs after poll() for the current pass, so a raise it
+    // learns of here has already missed this pass's own pre-block ask and must wait for
+    // the next one, which reads the same movement again via poll_set_take_signal() at the
+    // top of the loop. Refreshing the snapshot here as well would discharge that movement
+    // on an observation that never asked anything on its behalf.
+    bool signalled = poll_set_peek_signal(poll_set);
+    #else
+    bool signalled = false;
+    #endif
+    for (mp_uint_t i = 0; i < poll_set->map.alloc; ++i) {
+        if (!mp_map_slot_is_filled(&poll_set->map, i)) {
+            continue;
+        }
+
+        poll_obj_t *poll_obj = MP_OBJ_TO_PTR(poll_set->map.table[i].value);
+
+        if (poll_obj_fd_is_readiness(poll_obj)) {
+            if (poll_obj->pollfd->revents != 0) {
+                n_ready += 1;
+            }
+            continue;
+        }
+
+        if (poll_obj_should_be_asked(poll_obj, signalled)) {
+            int errcode;
+            mp_int_t ret = poll_obj->ioctl(poll_obj->obj, MP_STREAM_POLL, poll_obj_get_events(poll_obj), &errcode);
+            if (ret == -1) {
+                mp_raise_OSError(errcode);
+            }
+            poll_obj_set_revents(poll_obj, ret);
+        }
+        // Else skipped: poll_obj->revents keeps whatever this entry was last resolved to.
+        // For a fd-authoritative entry that is necessarily 0, carried over from a previous
+        // pass (a non-zero value there would have already ended that pass). For a composed
+        // or hybrid-signal entry it may instead be the non-zero value poll_set_resolve_pre_block()
+        // left here earlier in this same pass, before poll() ran with a forced zero timeout to
+        // collect fresh state for the rest of the set; that value is still current since
+        // nothing between the two calls could have changed it.
+
+        if (poll_obj->revents != 0) {
+            n_ready += 1;
+        }
+    }
+    return n_ready;
+}
+#endif // MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
 
 static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size_t *rwx_num, mp_uint_t timeout) {
     mp_uint_t start_ticks = mp_hal_ticks_ms();
@@ -366,14 +785,122 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
 
     #if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
 
+    // select.select() cannot coexist with these optimisations (see the #error above), so
+    // rwx_num is always NULL here; only the non-POSIX loop below uses it.
+    (void)rwx_num;
+
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    // Whether this is the first iteration of the loop below, used only by the pre-block
+    // ask: composed and signal entries need a leftover-readiness check before the first
+    // poll() of this call, never on later passes for the composed half (see
+    // poll_set_resolve_pre_block()'s doc comment). Meaningless without event sources, since
+    // nothing else in this loop varies by iteration count.
+    bool first_pass = true;
+    #endif
+
+    #if MICROPY_PY_SELECT_EVENT_SOURCE && MICROPY_HAL_WAKE_OBJ_HAS_POSIX_FD
+    // Claimed once for the whole call rather than per pass. A thread holds the same object
+    // for its lifetime, so re-asking each pass answers the same thing; it matters because a
+    // claim the port could not service is deliberately not cached, and re-asking would
+    // repeat its failed allocation on every pass of the sweep.
+    mp_hal_wake_obj_t *wake_obj = mp_hal_wake_obj_this_thread();
+    #endif
+
     for (;;) {
+        #if MICROPY_PY_SELECT_EVENT_SOURCE
+        // Whether the pre-block ask below found an entry already ready. Never returned on
+        // directly: doing so would report only the entries this ask resolves (composed and
+        // signal entries) without ever calling poll(), leaving every fd-authoritative entry's
+        // pollfd->revents at the zero poll_set_reset_revents() left it, so a fd-authoritative
+        // entry that was already readable when this call began would go unreported. Recorded
+        // here and forced into the timeout below instead, so poll() still runs, non-blocking,
+        // and poll_set_resolve_readiness() after it resolves every entry in one place.
+        bool pre_block_ready = false;
+        // mp_event_signal() is process-wide, so the count moves for raises aimed at other
+        // poll sets too. A set holding no SOURCE_SIGNAL entry has nothing that could have
+        // been readied by one, so it skips the snapshot entirely rather than resolving every
+        // entry again on each unrelated raise. Leaving its snapshot stale is safe: a later
+        // registration just sees movement it cannot attribute and does one extra ask.
+        bool signalled = poll_set->n_signal > 0 && poll_set_take_signal(poll_set);
+        if (first_pass || signalled) {
+            if (first_pass) {
+                poll_set_reset_revents(poll_set);
+            }
+            pre_block_ready = poll_set_resolve_pre_block(poll_set, first_pass, signalled) > 0;
+        }
+        // The pre-block ask may change a composed stream's requested fd direction.
+        poll_set_refresh_fd_events(poll_set);
+
+        // Refresh the reserved slot immediately before poll() blocks on it, with this
+        // thread's own wake object where the port has one: it belongs to no other thread,
+        // so a raise reaching it is never stolen by another thread's wait the way a single
+        // shared descriptor could be. A SOURCE_SIGNAL entry only ever depends on this slot
+        // to end a deadline block when poll_set_signal_wake_is_reliable() is true for it,
+        // and otherwise falls back to the period-capped sweep below regardless of what
+        // this slot is wired to. A purely fd-backed or composed entry is unaffected either
+        // way, as neither relies on this reserved slot for its own readiness.
+        #if MICROPY_HAL_WAKE_OBJ_HAS_POSIX_FD
+        poll_set->pollfds[0].fd = mp_hal_wake_obj_posix_fd(wake_obj);
+        #elif MICROPY_HAL_WAKE_EVENT_HAS_POSIX_FD
+        // No per-thread wake object on this port or build: the shared wake event is the
+        // only mechanism left, safe to inject for the same entitlement
+        // poll_set_signal_wake_is_reliable() checks above (at most one thread ever holds
+        // it), and -1 for every other thread so its poll() always falls back to the
+        // periodic sweep below.
+        poll_set->pollfds[0].fd = mp_sched_thread_can_run_callbacks() ? mp_hal_wake_event_fd() : -1;
+        #else
+        // No wake primitive this poll set can be given, so the slot stays empty and every
+        // signal source falls back to the periodic sweep below.
+        poll_set->pollfds[0].fd = -1;
+        #endif
+        poll_set->pollfds[0].events = POLLIN;
+        poll_set->pollfds[0].revents = 0;
+        #endif
+
+        // Whether this pass may block to the caller's deadline rather than falling back to
+        // the period-capped sweep below. Answered once: the unwakeable-wait check and the
+        // timeout computation both need it, and nothing between them can change it.
+        bool can_block_to_deadline = poll_set_all_have_wake_sources(poll_set);
+
+        #if MICROPY_PY_SELECT_EVENT_SOURCE && MICROPY_HAL_WAKE_OBJ_HAS_POSIX_FD
+        // A wake object the port could not back has no descriptor to inject, so nothing in
+        // the set below can be woken by a raise. Every way of reaching poll() from here
+        // absorbs that except one: a zero timeout returns immediately, a finite one is
+        // bounded by what the caller already asked for, and a set with no SOURCE_SIGNAL
+        // entries never depended on the slot at all. An indefinite wait holding entries
+        // whose only wake source is a raise has nothing left able to end it, so it raises
+        // here instead of blocking forever.
+        //
+        // This also raises where the set holds fd-backed entries that could have satisfied
+        // the poll on their own, which is deliberate. Proceeding would run the poll with
+        // its signal half inoperative: returning when a descriptor happened to fire, and
+        // hanging when only a raise would have, which is a lost wakeup presenting as a hang
+        // triggered by unrelated traffic. Failing where we know part of what was asked for
+        // cannot be honoured is the behaviour that stays diagnosable.
+        //
+        // Checked with the GIL still held, since it raises, and before the timeout is
+        // computed below, where all four of its inputs are already settled.
+        if (poll_set->pollfds[0].fd < 0 && poll_set->n_signal > 0
+            && timeout == (mp_uint_t)-1 && !pre_block_ready && can_block_to_deadline) {
+            mp_raise_OSError(MP_EMFILE);
+        }
+        #endif
+
         MP_THREAD_GIL_EXIT();
 
         // Compute the timeout.
         int t = MICROPY_PY_SELECT_IOCTL_CALL_PERIOD_MS;
-        if (poll_set_all_are_fds(poll_set)) {
-            // All our pollables are file descriptors, so we can use a blocking
-            // poll and let it (the underlying system) handle the timeout.
+        #if MICROPY_PY_SELECT_EVENT_SOURCE
+        if (pre_block_ready) {
+            // Never block: the pre-block ask above already found something ready, so this
+            // call to poll() exists only to collect fresh kernel state for the rest of the
+            // set (see pre_block_ready's declaration above), not to wait for anything.
+            t = 0;
+        } else
+        #endif
+        if (can_block_to_deadline) {
+            // Every entry has a wake source, so use a blocking poll and let it (the
+            // underlying system) handle the timeout.
             if (timeout == (mp_uint_t)-1) {
                 t = -1;
             } else {
@@ -387,48 +914,142 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
         }
 
         // Call system poll for those objects that have a file descriptor.
-        int n_ready = poll(poll_set->pollfds, poll_set->max_used, t);
+        int n = poll(poll_set->pollfds, poll_set->max_used, t);
 
         MP_THREAD_GIL_ENTER();
 
         // The call to poll() may have been interrupted, but per PEP 475 we must retry if the
         // signal is EINTR (this implements a special case of calling MP_HAL_RETRY_SYSCALL()).
-        if (n_ready == -1) {
+        if (n == -1) {
             int err = errno;
             if (err != EINTR) {
                 mp_raise_OSError(err);
             }
-            n_ready = 0;
         }
 
-        // Explicitly poll any objects that do not have a file descriptor.
-        if (!poll_set_all_are_fds(poll_set)) {
-            n_ready += poll_set_poll_once(poll_set, rwx_num);
+        #if MICROPY_PY_SELECT_EVENT_SOURCE
+        // Drain only after polling readable, never before: the reserved slot's fd is
+        // level-triggered and counting, so draining ahead of the wait it was meant to end
+        // discards the raise and leaves that wait with nothing to wake it.
+        if (poll_set->pollfds[0].revents != 0) {
+            #if MICROPY_HAL_WAKE_OBJ_HAS_POSIX_FD
+            mp_hal_wake_obj_drain(wake_obj);
+            #elif MICROPY_HAL_WAKE_EVENT_HAS_POSIX_FD
+            mp_hal_wake_event_drain();
+            #endif
         }
+        #endif
+
+        // Resolve readiness for every entry now that poll() has produced fresh state. On the
+        // first iteration, the pre-block ask above already asked every composed entry once;
+        // this call still asks any entry whose own fd just fired (poll_obj_should_be_asked()),
+        // composed or not, and always asks any entry with no fd at all.
+        mp_uint_t n_ready = poll_set_resolve_readiness(poll_set);
 
         // Return if an object is ready, or if the timeout expired.
         if (n_ready > 0 || (has_timeout && mp_hal_ticks_ms() - start_ticks >= timeout)) {
             return n_ready;
         }
 
-        // This would be mp_event_wait_ms() but the call to poll() above already includes a delay.
+        // Drain before pumping: mp_sched_unlock() raises for any callbacks left queued
+        // after a pump, and draining afterwards would eat that token. The wake-event drain
+        // above already happened before this point, so this is only the queued-callback pump.
+        //
+        // This would be mp_event_wait_ms() but the call to poll() above already includes a
+        // delay.
         mp_event_handle_nowait();
+        #if MICROPY_PY_SELECT_EVENT_SOURCE
+        first_pass = false;
+        #endif
     }
 
     #else
 
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    bool first_pass = true;
+    #if defined(MICROPY_PY_SELECT_EVENT_SOURCE_PREPARE) && defined(MICROPY_PY_SELECT_EVENT_SOURCE_WAIT)
+    bool wake_reliable = false;
+    for (mp_uint_t i = 0; i < poll_set->map.alloc; ++i) {
+        if (mp_map_slot_is_filled(&poll_set->map, i)) {
+            poll_obj_t *poll_obj = MP_OBJ_TO_PTR(poll_set->map.table[i].value);
+            if (poll_obj->event_flags & MP_STREAM_EVENT_SOURCE_SIGNAL) {
+                wake_reliable = MICROPY_PY_SELECT_EVENT_SOURCE_PREPARE();
+                break;
+            }
+        }
+    }
+    #elif defined(MICROPY_PY_SELECT_EVENT_SOURCE_PREPARE) || defined(MICROPY_PY_SELECT_EVENT_SOURCE_WAIT)
+    #error "Generic select event wake requires both PREPARE and WAIT"
+    #endif
+    #endif
     for (;;) {
-        // poll the objects
+        #if MICROPY_PY_SELECT_EVENT_SOURCE
+        uint32_t seen = MICROPY_EVENT_SIGNAL_COUNT_GET();
+        bool signalled = first_pass || seen != poll_set->signal_seen;
+        poll_set->signal_seen = seen;
+        mp_uint_t n_ready = poll_set_poll_once(poll_set, rwx_num, signalled);
+        first_pass = false;
+        #else
         mp_uint_t n_ready = poll_set_poll_once(poll_set, rwx_num);
+        #endif
         uint32_t elapsed = mp_hal_ticks_ms() - start_ticks;
         if (n_ready > 0 || (has_timeout && elapsed >= timeout)) {
             return n_ready;
         }
+        #if MICROPY_PY_SELECT_EVENT_SOURCE
+        bool has_signal = false;
+        for (mp_uint_t i = 0; i < poll_set->map.alloc; ++i) {
+            if (mp_map_slot_is_filled(&poll_set->map, i)) {
+                poll_obj_t *poll_obj = MP_OBJ_TO_PTR(poll_set->map.table[i].value);
+                has_signal |= (poll_obj->event_flags & MP_STREAM_EVENT_SOURCE_SIGNAL) != 0;
+            }
+        }
+        if (!has_signal) {
+            if (has_timeout) {
+                mp_event_wait_ms(timeout - elapsed);
+            } else {
+                mp_event_wait_indefinite();
+            }
+            continue;
+        }
+        mp_event_handle_nowait();
+        if (MICROPY_EVENT_SIGNAL_COUNT_GET() != poll_set->signal_seen) {
+            continue;
+        }
+        bool all_signalled = true;
+        for (mp_uint_t i = 0; i < poll_set->map.alloc; ++i) {
+            if (mp_map_slot_is_filled(&poll_set->map, i)) {
+                poll_obj_t *poll_obj = MP_OBJ_TO_PTR(poll_set->map.table[i].value);
+                if ((poll_obj->event_flags & (MP_STREAM_EVENT_SOURCE_SIGNAL | MP_STREAM_EVENT_SOURCE_FD))
+                    != MP_STREAM_EVENT_SOURCE_SIGNAL) {
+                    all_signalled = false;
+                    break;
+                }
+            }
+        }
+        elapsed = mp_hal_ticks_ms() - start_ticks;
+        if (has_timeout && elapsed >= timeout) {
+            return 0;
+        }
+        #ifdef MICROPY_PY_SELECT_EVENT_SOURCE_WAIT
+        if (wake_reliable && all_signalled) {
+            mp_uint_t remaining = has_timeout ? timeout - elapsed : 0;
+            mp_int_t wait_ms = has_timeout ? (mp_int_t)MIN(remaining, (mp_uint_t)MP_INT_MAX) : -1;
+            MICROPY_PY_SELECT_EVENT_SOURCE_WAIT(wait_ms);
+        } else
+        #else
+        (void)all_signalled;
+        #endif
+        {
+            mp_event_wait_ms(1);
+        }
+        #else
         if (has_timeout) {
             mp_event_wait_ms(timeout - elapsed);
         } else {
             mp_event_wait_indefinite();
         }
+        #endif
     }
 
     #endif
@@ -529,11 +1150,67 @@ static mp_obj_t poll_unregister(mp_obj_t self_in, mp_obj_t obj_in) {
     #if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
     if (elem != NULL) {
         poll_obj_t *poll_obj = (poll_obj_t *)MP_OBJ_TO_PTR(elem->value);
+        #if MICROPY_PY_SELECT_EVENT_SOURCE
+        // is_signal drives the Unregister ioctl call below, issued for any stream that
+        // declared SOURCE_SIGNAL so it can release its stored cb/ctx, regardless of
+        // whether that declaration also counted toward n_signal/n_signal_nofd. counts_as_signal
+        // mirrors the condition poll_set_add_obj() incremented under, so the decrement
+        // here can never touch a counter this entry never contributed to.
+        bool is_signal = (poll_obj->event_flags & MP_STREAM_EVENT_SOURCE_SIGNAL) != 0;
+        bool counts_as_signal = poll_obj_counts_as_signal(poll_obj);
+        bool is_signal_nofd = counts_as_signal && poll_obj->pollfd == NULL;
+        #endif
         if (poll_obj->pollfd != NULL) {
             poll_obj->pollfd->fd = -1;
             --self->poll_set.used;
+            #if MICROPY_PY_SELECT_EVENT_SOURCE
+            // Cleared so nothing can reach this pollfd through poll_obj between here and
+            // the Unregister ioctl below, which can re-enter Python. Not needed without
+            // that ioctl call: no code below this point ever reads poll_obj->pollfd again.
+            poll_obj->pollfd = NULL;
+            #endif
         }
         elem->value = MP_OBJ_NULL;
+        #if MICROPY_PY_SELECT_EVENT_SOURCE
+        // n_signal/n_signal_nofd are brought back in step with map.used here, before the
+        // Unregister ioctl below that can re-enter Python: poll_set_all_have_wake_sources()
+        // must never see a registration this entry no longer holds, even if that ioctl call
+        // triggers nested access to this poll set.
+        if (counts_as_signal) {
+            --self->poll_set.n_signal;
+            if (is_signal_nofd) {
+                --self->poll_set.n_signal_nofd;
+            }
+        }
+        // Issued only for a stream that declared SOURCE_SIGNAL, after every poll-set
+        // mutation above is complete: mp_map_lookup() with MP_MAP_LOOKUP_REMOVE_IF_FOUND
+        // has already cleared this slot's key and decremented map->used, so poll_obj is
+        // already invisible to poll_set_add_fd()'s realloc fixup loop, and elem->value and
+        // pollfd are cleared above, so a driver that re-enters Python from its own
+        // unregister handling can only observe a poll set that is already fully consistent
+        // without this entry.
+        if (is_signal) {
+            mp_stream_event_source_t source = {
+                .cb = NULL, .ctx = NULL, .events = 0, .op = MP_STREAM_EVENT_OP_UNREGISTER,
+                .fd = -1, .fd_events = 0, .flags = 0,
+            };
+            int errcode;
+            poll_obj->ioctl(poll_obj->obj, MP_STREAM_SET_EVENT_SOURCE, (uintptr_t)&source, &errcode);
+        }
+        #endif
+    }
+    #elif MICROPY_PY_SELECT_EVENT_SOURCE
+    if (elem != NULL) {
+        poll_obj_t *poll_obj = MP_OBJ_TO_PTR(elem->value);
+        elem->value = MP_OBJ_NULL;
+        if (poll_obj->event_flags & MP_STREAM_EVENT_SOURCE_SIGNAL) {
+            mp_stream_event_source_t source = {
+                .cb = NULL, .ctx = NULL, .events = 0, .op = MP_STREAM_EVENT_OP_UNREGISTER,
+                .fd = -1, .fd_events = 0, .flags = 0,
+            };
+            int errcode;
+            poll_obj->ioctl(poll_obj->obj, MP_STREAM_SET_EVENT_SOURCE, (uintptr_t)&source, &errcode);
+        }
     }
     #else
     (void)elem;
