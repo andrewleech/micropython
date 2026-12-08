@@ -127,6 +127,9 @@ typedef struct _mp_obj_ssl_socket_t {
 
     uintptr_t poll_mask; // Indicates which read or write operations the protocol needs next
     int last_error; // The last error code, if any
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    bool sock_may_block; // Whether the underlying socket may block (default true)
+    #endif
 
     #ifdef MBEDTLS_SSL_PROTO_DTLS
     mp_uint_t timer_start_ms;
@@ -804,6 +807,10 @@ static mp_obj_t ssl_socket_make_new(mp_obj_ssl_context_t *ssl_context, mp_obj_t 
     o->sock = sock;
     o->poll_mask = 0;
     o->last_error = 0;
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    // A socket set non-blocking before wrapping must be set again through this wrapper.
+    o->sock_may_block = true;
+    #endif
 
     int ret;
     uint32_t flags = 0;
@@ -998,7 +1005,11 @@ static mp_obj_t socket_setblocking(mp_obj_t self_in, mp_obj_t flag_in) {
     mp_obj_t dest[3];
     mp_load_method(sock, MP_QSTR_setblocking, dest);
     dest[2] = flag_in;
-    return mp_call_method_n_kw(1, 0, dest);
+    mp_obj_t ret = mp_call_method_n_kw(1, 0, dest);
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    o->sock_may_block = mp_obj_is_true(flag_in);
+    #endif
+    return ret;
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(socket_setblocking_obj, socket_setblocking);
 
@@ -1025,22 +1036,92 @@ static mp_uint_t socket_ioctl(mp_obj_t o_in, mp_uint_t request, uintptr_t arg, i
         }
 
         // Take into account that the library might have buffered data already
-        int has_pending = 0;
         if (arg & MP_STREAM_POLL_RD) {
-            has_pending = mbedtls_ssl_check_pending(&self->ssl);
-            if (has_pending) {
+            #if MICROPY_PY_SELECT_EVENT_SOURCE
+            // The socket fd is only a wake source; TLS determines readiness.
+            bool has_data = mbedtls_ssl_get_bytes_avail(&self->ssl) > 0;
+            if (!has_data && mbedtls_ssl_check_pending(&self->ssl)) {
+                // A buffered record may still need processing.
+                if (self->sock_may_block) {
+                    // Pumping could block, so preserve the existing pending-record behaviour.
+                    has_data = true;
+                } else {
+                    // Process the record without consuming application bytes.
+                    store_active_context(self->ssl_context);
+                    byte dummy;
+                    int pump_ret = mbedtls_ssl_read(&self->ssl, &dummy, 0);
+                    if (pump_ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                        // The next event-source refresh will watch for writes.
+                        self->poll_mask = MP_STREAM_POLL_WR;
+                    } else if (pump_ret < 0 && pump_ret != MBEDTLS_ERR_SSL_WANT_READ
+                               && pump_ret != MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY
+                               #if defined(MBEDTLS_SSL_PROTO_TLS1_3)
+                               && pump_ret != MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+                               #endif
+                               ) {
+                        // Latch the error for the next read or write.
+                        self->last_error = pump_ret;
+                        return MP_STREAM_POLL_NVAL;
+                    }
+                    has_data = mbedtls_ssl_get_bytes_avail(&self->ssl) > 0;
+                }
+            }
+            if (has_data) {
                 ret |= MP_STREAM_POLL_RD;
                 if (arg == MP_STREAM_POLL_RD) {
                     // Shortcut if we only need to read and we have buffered data, no need to go to the underlying socket
                     return MP_STREAM_POLL_RD;
                 }
             }
+            #else
+            if (mbedtls_ssl_check_pending(&self->ssl)) {
+                ret |= MP_STREAM_POLL_RD;
+                if (arg == MP_STREAM_POLL_RD) {
+                    // Shortcut if we only need to read and we have buffered data, no need to go to the underlying socket
+                    return MP_STREAM_POLL_RD;
+                }
+            }
+            #endif
         }
     }
     #if MICROPY_STREAMS_DELEGATE_ERROR
     else if (request == MP_STREAM_RAISE_ERROR) {
         // Raise error with detailed error string
         mbedtls_raise_error((int)arg);
+    }
+    #endif
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    else if (request == MP_STREAM_GET_FILENO) {
+        if (sock == MP_OBJ_NULL) {
+            // A closed socket has no fd.
+            *errcode = MP_EINVAL;
+            return MP_STREAM_ERROR;
+        }
+        // Delegate to the underlying socket, which supplies the wake source.
+    } else if (request == MP_STREAM_SET_EVENT_SOURCE) {
+        mp_stream_event_source_t *source = (mp_stream_event_source_t *)arg;
+        source->cb = NULL;
+        source->ctx = NULL;
+        source->fd = -1;
+        source->fd_events = 0;
+        source->flags = 0;
+        if (sock == MP_OBJ_NULL) {
+            // A closed socket has no wake source.
+            *errcode = MP_EINVAL;
+            return MP_STREAM_ERROR;
+        }
+        int fd_errcode;
+        mp_uint_t fd = mp_get_stream(sock)->ioctl(sock, MP_STREAM_GET_FILENO, 0, &fd_errcode);
+        if (fd == MP_STREAM_ERROR) {
+            // The underlying socket has no fd either; same fallback.
+            *errcode = MP_EINVAL;
+            return MP_STREAM_ERROR;
+        }
+        // Readiness is resolved by TLS; renegotiation can change the fd direction.
+        source->fd = fd;
+        source->fd_events = self->poll_mask ? self->poll_mask : source->events;
+        source->flags = MP_STREAM_EVENT_SOURCE_FD | MP_STREAM_EVENT_FD_DYNAMIC;
+        return 0;
     }
     #endif
     else {
