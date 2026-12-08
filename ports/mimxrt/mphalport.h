@@ -55,6 +55,54 @@
 #define MICROPY_INTERNAL_WFE(TIMEOUT_MS) __WFE()
 #endif
 
+#if MICROPY_HW_ENABLE_EVENT_SOURCE
+// Event wake backing. mp_hal_signal_event() advances mp_hal_event_seq, then raises SEV.
+// MICROPY_INTERNAL_WFE() sleeps with WFE: a raise between a waiter's last check and its
+// WFE sets the event register, so that WFE returns at once and the raise is not lost.
+// Any interrupt also ends WFE, so SysTick (1 kHz) bounds every sleep. A stale event
+// register only causes one early return, which waiters re-evaluate. Boards that define
+// MICROPY_INTERNAL_WFE as empty (the RT1170 boards) never sleep: WAIT returns at once and
+// select spins until a raise or its deadline, as select already does there without this.
+
+// Raise sequence, advanced by every mp_hal_signal_event(). Never cleared: each select
+// waiter compares it with its own snapshot, so no waiter consumes another's raise.
+extern volatile uint32_t mp_hal_event_seq;
+
+// Callable from any interrupt priority or thread context, no atomic section needed.
+static inline void mp_hal_event_raise(void) {
+    __atomic_fetch_add(&mp_hal_event_seq, 1, __ATOMIC_RELEASE);
+    __SEV();
+}
+#define mp_hal_signal_event() mp_hal_event_raise()
+
+// Select event-source wait hooks. PREPARE gives the calling poll its own snapshot of the
+// raise sequence before the first readiness sweep. It returns false if that cannot be
+// kept (threads enabled, an interrupt handler, or too deeply nested polls), in which
+// case the caller uses bounded sweeps. WAIT(timeout_ms) returns at once if the sequence
+// moved since the caller's snapshot, otherwise once any interrupt has occurred (at most
+// one SysTick period); the caller re-sweeps and applies its own deadline. WAIT does not
+// sleep for timeout_ms == 0. The caller's stack pointer identifies the poll call, so
+// both hooks must be expanded in the same function.
+static inline __attribute__((always_inline)) uintptr_t mp_hal_event_waiter_id(void) {
+    uintptr_t sp;
+    __asm volatile ("mov %0, sp" : "=r" (sp));
+    return sp;
+}
+bool mp_hal_event_prepare(uintptr_t waiter);
+void mp_hal_event_wait(uintptr_t waiter, int timeout_ms);
+void mp_hal_event_reset(void);
+#define MICROPY_PY_SELECT_EVENT_SOURCE_PREPARE() mp_hal_event_prepare(mp_hal_event_waiter_id())
+#define MICROPY_PY_SELECT_EVENT_SOURCE_WAIT(timeout_ms) \
+    mp_hal_event_wait(mp_hal_event_waiter_id(), (timeout_ms))
+
+// Lock-free LDREX/STREX loop; release on the increment, acquire on the read. Taking an
+// exception clears the exclusive monitor, so if an interrupt raises between LDREX and
+// STREX the interrupted STREX fails and the loop retries with the new value.
+#define MICROPY_EVENT_SIGNAL_COUNT_INC() \
+    ((void)__atomic_fetch_add(&mp_event_signal_count, 1, __ATOMIC_RELEASE))
+#define MICROPY_EVENT_SIGNAL_COUNT_GET() __atomic_load_n(&mp_event_signal_count, __ATOMIC_ACQUIRE)
+#endif
+
 #define MICROPY_HW_USB_CDC_TX_TIMEOUT   (500)
 
 #define MP_HAL_PIN_FMT                  "%q"

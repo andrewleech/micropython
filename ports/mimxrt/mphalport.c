@@ -136,3 +136,81 @@ void mp_hal_generate_laa_mac(int idx, uint8_t buf[6]) {
 MP_WEAK void mp_hal_get_mac(int idx, uint8_t buf[6]) {
     mp_hal_generate_laa_mac(idx, buf);
 }
+
+#if MICROPY_HW_ENABLE_EVENT_SOURCE
+volatile uint32_t mp_hal_event_seq;
+
+#define EVENT_WAITERS_MAX (4)
+
+// Select poll calls in progress, outermost first, each with its own snapshot of
+// mp_hal_event_seq. A poll call gives no notice when it returns or raises, so it is
+// identified by its stack pointer: a nested poll (for example from a scheduled callback
+// run inside an outer poll) has a lower one, and an entry below the current caller's
+// stack pointer belongs to a poll that has already returned or raised. Only thread mode
+// uses the table.
+typedef struct {
+    uintptr_t waiter;
+    uint32_t seen;
+} event_waiter_t;
+static event_waiter_t event_waiters[EVENT_WAITERS_MAX];
+static size_t event_waiters_len;
+
+bool mp_hal_event_prepare(uintptr_t waiter) {
+    #if MICROPY_PY_THREAD
+    // Another thread's poll could change the table.
+    return false;
+    #endif
+    if (__get_IPSR() != 0) {
+        // A poll in an interrupt handler could preempt a thread-mode table update.
+        return false;
+    }
+    // Drop polls that have returned or raised, including an earlier call from this frame.
+    size_t n = event_waiters_len;
+    while (n > 0 && event_waiters[n - 1].waiter <= waiter) {
+        --n;
+    }
+    event_waiters_len = n;
+    if (n == EVENT_WAITERS_MAX) {
+        return false;
+    }
+    // Taken before the caller's first sweep: a raise after this either is seen by that
+    // sweep or leaves the sequence moved for the next WAIT.
+    event_waiters[n].waiter = waiter;
+    event_waiters[n].seen = __atomic_load_n(&mp_hal_event_seq, __ATOMIC_ACQUIRE);
+    event_waiters_len = n + 1;
+    return true;
+}
+
+void mp_hal_event_wait(uintptr_t waiter, int timeout_ms) {
+    if (timeout_ms == 0) {
+        return;
+    }
+    // Drop nested polls that have returned or raised; this caller's entry is then last.
+    size_t n = event_waiters_len;
+    while (n > 0 && event_waiters[n - 1].waiter < waiter) {
+        --n;
+    }
+    event_waiters_len = n;
+    if (n == 0 || event_waiters[n - 1].waiter != waiter) {
+        // No snapshot for this caller (not expected), so wait as a bounded sweep would.
+        MICROPY_INTERNAL_WFE(timeout_ms);
+        return;
+    }
+    event_waiter_t *w = &event_waiters[n - 1];
+    uint32_t seq = __atomic_load_n(&mp_hal_event_seq, __ATOMIC_ACQUIRE);
+    if (seq == w->seen) {
+        // A raise from here on sets the event register, so the WFE returns at once; any
+        // other interrupt, including SysTick, also ends it.
+        MICROPY_INTERNAL_WFE(timeout_ms);
+        seq = __atomic_load_n(&mp_hal_event_seq, __ATOMIC_ACQUIRE);
+    }
+    // The caller sweeps again before its next WAIT, which covers every raise up to this
+    // value. Only this caller's snapshot moves.
+    w->seen = seq;
+}
+
+// A soft reset ends every poll call.
+void mp_hal_event_reset(void) {
+    event_waiters_len = 0;
+}
+#endif
