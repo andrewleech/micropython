@@ -1,6 +1,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <limits.h>
 
 #include "py/obj.h"
 #include "py/objfun.h"
@@ -20,6 +25,8 @@
 #include "py/binary.h"
 #include "py/bc.h"
 #include "py/mphal.h"
+#include "py/mperrno.h"
+#include "py/mpthread.h"
 
 // expected output of this file is found in extra_coverage.py.exp
 
@@ -147,6 +154,447 @@ static MP_DEFINE_CONST_OBJ_TYPE(
     protocol, &textio_stream_p2,
     locals_dict, &rawfile_locals_dict2
     );
+
+#if MICROPY_PY_SELECT_EVENT_SOURCE
+
+// A stream that answers MP_STREAM_SET_EVENT_SOURCE itself, standing in for a hardware
+// driver so the SOURCE_SIGNAL wake path is testable on unix without real hardware. Built
+// with no fd (SelectSignalStream()) it registers as a bare wake source; built with_fd=True
+// it opens its own pipe(2) pair and registers as SOURCE_FD, FD_DYNAMIC and SOURCE_SIGNAL
+// together, matching a driver that is both fd-backed and able to raise spontaneously (e.g.
+// an interrupt landing between two poll() calls on its own fd). The pipe is internal, not
+// Python's os.pipe, because the unix port exposes no fd-returning call a test could use to
+// supply one from outside.
+// With mode 2, the pipe's write end starts watched for read and changes to write during
+// the first readiness ask. It reports read readiness once that write end is writable.
+//
+// ready is this stream's answer to MP_STREAM_POLL, set independently of any fd; signal()
+// updates it and then invokes the armed callback synchronously, standing in for an ISR or
+// another thread calling mp_event_signal() through it. write_fd() and drain_fd() drive and
+// clear real activity on the pipe's read end, for cases that must exercise the kernel's own
+// poll() wake rather than this stream's readiness answer. arm_count follows the O3b
+// contract: a stream declaring SOURCE_SIGNAL can be registered into more than one poll set
+// sharing this one cb/ctx pair, so it counts registrations and releases them only when the
+// count returns to zero, never on every individual Unregister.
+typedef struct _mp_obj_signal_stream_t {
+    mp_obj_base_t base;
+    int fd;    // end registered with select.poll(), or -1 if this entry has no fd
+    int wr_fd; // other end, or -1 if this entry has no fd
+    uint16_t ready;
+    uint16_t poll_count;
+    bool change_direction;
+    uint8_t arm_count;
+    #if MICROPY_UNIX_COVERAGE_GENERIC_SELECT
+    uint16_t on_poll_mask;
+    bool fd_ready_test;
+    #endif
+    // 0xff before the first MP_STREAM_SET_EVENT_SOURCE call; otherwise one of the
+    // MP_STREAM_EVENT_OP_* values from py/stream.h.
+    uint8_t last_op;
+    void (*cb)(void *ctx);
+    void *ctx;
+} mp_obj_signal_stream_t;
+
+#if MICROPY_UNIX_COVERAGE_GENERIC_SELECT
+MP_REGISTER_ROOT_POINTER(void *coverage_select_wait_stream);
+static uint16_t coverage_select_wait_mask;
+static bool coverage_select_wait_active;
+static bool coverage_select_degraded;
+static bool coverage_select_recording;
+static unsigned long coverage_select_recorded_timeout;
+
+void mp_coverage_select_record_wait(unsigned long timeout) {
+    if (coverage_select_recording) {
+        coverage_select_recorded_timeout = timeout;
+        coverage_select_recording = false;
+    }
+}
+
+int mp_coverage_select_prepare(void) {
+    if (coverage_select_degraded) {
+        return false;
+    }
+    #if MICROPY_HAL_WAKE_OBJ_HAS_POSIX_FD
+    return mp_hal_wake_obj_posix_fd(mp_hal_wake_obj_this_thread()) >= 0;
+    #else
+    return mp_hal_wake_event_fd() >= 0;
+    #endif
+}
+
+void mp_coverage_select_wait(long timeout) {
+    mp_obj_signal_stream_t *stream = MP_STATE_VM(coverage_select_wait_stream);
+    MP_STATE_VM(coverage_select_wait_stream) = NULL;
+    if (stream != NULL) {
+        stream->ready = coverage_select_wait_mask;
+        if (stream->cb != NULL) {
+            stream->cb(stream->ctx);
+        }
+    }
+    #if MICROPY_HAL_WAKE_OBJ_HAS_POSIX_FD
+    mp_hal_wake_obj_t *wake = mp_hal_wake_obj_this_thread();
+    struct pollfd pfd = { .fd = mp_hal_wake_obj_posix_fd(wake), .events = POLLIN };
+    #else
+    struct pollfd pfd = { .fd = mp_hal_wake_event_fd(), .events = POLLIN };
+    #endif
+    __atomic_store_n(&coverage_select_wait_active, true, __ATOMIC_RELEASE);
+    MP_THREAD_GIL_EXIT();
+    int ret = poll(&pfd, 1, timeout > INT_MAX ? INT_MAX : timeout);
+    MP_THREAD_GIL_ENTER();
+    __atomic_store_n(&coverage_select_wait_active, false, __ATOMIC_RELEASE);
+    if (ret > 0) {
+        #if MICROPY_HAL_WAKE_OBJ_HAS_POSIX_FD
+        mp_hal_wake_obj_drain(wake);
+        #else
+        mp_hal_wake_event_drain();
+        #endif
+    }
+}
+
+static mp_obj_t signal_stream_on_wait(mp_obj_t self_in, mp_obj_t mask_in) {
+    MP_STATE_VM(coverage_select_wait_stream) = MP_OBJ_TO_PTR(self_in);
+    coverage_select_wait_mask = mp_obj_get_int(mask_in);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(signal_stream_on_wait_obj, signal_stream_on_wait);
+
+static mp_obj_t signal_stream_wait_active(mp_obj_t self_in) {
+    (void)self_in;
+    return mp_obj_new_bool(__atomic_load_n(&coverage_select_wait_active, __ATOMIC_ACQUIRE));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(signal_stream_wait_active_obj, signal_stream_wait_active);
+
+static mp_obj_t signal_stream_set_degraded(mp_obj_t self_in, mp_obj_t value) {
+    (void)self_in;
+    coverage_select_degraded = mp_obj_is_true(value);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(signal_stream_set_degraded_obj, signal_stream_set_degraded);
+
+static mp_obj_t signal_stream_watch_wait(mp_obj_t self_in) {
+    (void)self_in;
+    coverage_select_recorded_timeout = 0;
+    coverage_select_recording = true;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(signal_stream_watch_wait_obj, signal_stream_watch_wait);
+
+static mp_obj_t signal_stream_wait_timeout(mp_obj_t self_in) {
+    (void)self_in;
+    coverage_select_recording = false;
+    return mp_obj_new_int_from_uint(coverage_select_recorded_timeout);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(signal_stream_wait_timeout_obj, signal_stream_wait_timeout);
+
+static mp_obj_t signal_stream_on_poll(mp_obj_t self_in, mp_obj_t mask_in) {
+    mp_obj_signal_stream_t *self = MP_OBJ_TO_PTR(self_in);
+    self->on_poll_mask = mp_obj_get_int(mask_in);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(signal_stream_on_poll_obj, signal_stream_on_poll);
+#endif
+
+static mp_obj_t signal_stream_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args) {
+    mp_arg_check_num(n_args, n_kw, 0, 1, false);
+    mp_obj_signal_stream_t *o = mp_obj_malloc(mp_obj_signal_stream_t, type);
+    o->fd = -1;
+    o->wr_fd = -1;
+    int mode = n_args > 0 ? mp_obj_get_int(args[0]) : 0;
+    if (mode) {
+        int fds[2];
+        if (pipe(fds) != 0) {
+            mp_raise_OSError(errno);
+        }
+        // Non-blocking so drain_fd() can read until empty without risking a wait of its
+        // own; a blocking pipe would hang there once the last pending byte is consumed.
+        if (fcntl(fds[0], F_SETFL, O_NONBLOCK) != 0 || fcntl(fds[1], F_SETFL, O_NONBLOCK) != 0) {
+            int e = errno;
+            close(fds[0]);
+            close(fds[1]);
+            mp_raise_OSError(e);
+        }
+        o->fd = fds[mode == 2 ? 1 : 0];
+        o->wr_fd = fds[mode == 2 ? 0 : 1];
+    }
+    o->ready = 0;
+    #if MICROPY_UNIX_COVERAGE_GENERIC_SELECT
+    o->on_poll_mask = 0;
+    o->fd_ready_test = mode == 3;
+    #endif
+    o->poll_count = 0;
+    o->change_direction = mode == 2;
+    o->arm_count = 0;
+    o->last_op = 0xff;
+    o->cb = NULL;
+    o->ctx = NULL;
+    return MP_OBJ_FROM_PTR(o);
+}
+
+static mp_obj_t signal_stream_set_ready(mp_obj_t self_in, mp_obj_t mask_in) {
+    mp_obj_signal_stream_t *self = MP_OBJ_TO_PTR(self_in);
+    self->ready = mp_obj_get_int(mask_in);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(signal_stream_set_ready_obj, signal_stream_set_ready);
+
+static mp_obj_t signal_stream_write_fd(mp_obj_t self_in) {
+    mp_obj_signal_stream_t *self = MP_OBJ_TO_PTR(self_in);
+    if (self->wr_fd < 0) {
+        mp_raise_OSError(MP_EINVAL);
+    }
+    if (write(self->wr_fd, "x", 1) != 1) {
+        mp_raise_OSError(errno);
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(signal_stream_write_fd_obj, signal_stream_write_fd);
+
+// Reads self->fd empty and returns the byte count read, or 0 if the stream has no fd.
+// Shared by drain_fd() and the MP_STREAM_POLL case: a hybrid SOURCE_FD+SOURCE_SIGNAL entry
+// must not leave its fd readable once it has told the wait loop it is not ready, or the
+// kernel poll() call at the top of every remaining loop iteration wakes on the fd and spins
+// until the timeout expires.
+static mp_int_t signal_stream_drain(mp_obj_signal_stream_t *self) {
+    if (self->fd < 0) {
+        return 0;
+    }
+    char buf[64];
+    mp_int_t total = 0;
+    for (;;) {
+        ssize_t n = read(self->fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            mp_raise_OSError(errno);
+        }
+        if (n == 0) {
+            break;
+        }
+        total += n;
+    }
+    return total;
+}
+
+static mp_obj_t signal_stream_drain_fd(mp_obj_t self_in) {
+    mp_obj_signal_stream_t *self = MP_OBJ_TO_PTR(self_in);
+    if (self->fd < 0) {
+        mp_raise_OSError(MP_EINVAL);
+    }
+    return mp_obj_new_int(signal_stream_drain(self));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(signal_stream_drain_fd_obj, signal_stream_drain_fd);
+
+static mp_obj_t signal_stream_close(mp_obj_t self_in) {
+    mp_obj_signal_stream_t *self = MP_OBJ_TO_PTR(self_in);
+    if (self->fd >= 0) {
+        close(self->fd);
+        self->fd = -1;
+    }
+    if (self->wr_fd >= 0) {
+        close(self->wr_fd);
+        self->wr_fd = -1;
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(signal_stream_close_obj, signal_stream_close);
+
+static mp_obj_t signal_stream_signal(mp_obj_t self_in, mp_obj_t mask_in) {
+    mp_obj_signal_stream_t *self = MP_OBJ_TO_PTR(self_in);
+    self->ready = mp_obj_get_int(mask_in);
+    if (self->cb != NULL) {
+        self->cb(self->ctx);
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(signal_stream_signal_obj, signal_stream_signal);
+
+static mp_obj_t signal_stream_poll_count(mp_obj_t self_in) {
+    mp_obj_signal_stream_t *self = MP_OBJ_TO_PTR(self_in);
+    return mp_obj_new_int(self->poll_count);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(signal_stream_poll_count_obj, signal_stream_poll_count);
+
+static mp_obj_t signal_stream_arm_count(mp_obj_t self_in) {
+    mp_obj_signal_stream_t *self = MP_OBJ_TO_PTR(self_in);
+    return mp_obj_new_int(self->arm_count);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(signal_stream_arm_count_obj, signal_stream_arm_count);
+
+static mp_obj_t signal_stream_last_op(mp_obj_t self_in) {
+    mp_obj_signal_stream_t *self = MP_OBJ_TO_PTR(self_in);
+    if (self->last_op == 0xff) {
+        return mp_const_none;
+    }
+    return mp_obj_new_int(self->last_op);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(signal_stream_last_op_obj, signal_stream_last_op);
+
+static void signal_stream_test_callback(void *ctx) {
+    (void)ctx;
+    mp_event_signal();
+}
+
+static void signal_stream_test_callback_other(void *ctx) {
+    (void)ctx;
+    mp_hal_signal_event();
+}
+
+static unsigned int signal_stream_unbacked_count;
+static void signal_stream_test_callback_unbacked(void *ctx) {
+    (void)ctx;
+    __atomic_add_fetch(&signal_stream_unbacked_count, 1, __ATOMIC_RELAXED);
+}
+
+static mp_obj_t signal_stream_register_source(mp_obj_t self_in, mp_obj_t obj_in, mp_obj_t mode_in) {
+    mp_int_t mode = mp_obj_get_int(mode_in);
+    mp_stream_event_source_t source = {
+        .cb = mode == 1 ? signal_stream_test_callback_other
+            : mode == 3 ? signal_stream_test_callback_unbacked : signal_stream_test_callback,
+        .ctx = mode == 2 ? MP_OBJ_TO_PTR(self_in) : NULL,
+        .op = MP_STREAM_EVENT_OP_REGISTER,
+    };
+    int err = 0;
+    const mp_stream_p_t *stream = mp_get_stream_raise(obj_in, MP_STREAM_OP_IOCTL);
+    mp_uint_t result = stream->ioctl(obj_in, MP_STREAM_SET_EVENT_SOURCE, (uintptr_t)&source, &err);
+    return mp_obj_new_int(result == MP_STREAM_ERROR ? err : 0);
+}
+static MP_DEFINE_CONST_FUN_OBJ_3(signal_stream_register_source_obj, signal_stream_register_source);
+
+static mp_uint_t signal_stream_ioctl(mp_obj_t o_in, mp_uint_t request, uintptr_t arg, int *errcode) {
+    mp_obj_signal_stream_t *o = MP_OBJ_TO_PTR(o_in);
+    switch (request) {
+        case MP_STREAM_POLL:
+            ++o->poll_count;
+            #if MICROPY_UNIX_COVERAGE_GENERIC_SELECT
+            if (o->fd_ready_test) {
+                if (o->poll_count == 1) {
+                    if (write(o->wr_fd, "x", 1) != 1) {
+                        *errcode = errno;
+                        return MP_STREAM_ERROR;
+                    }
+                    return 0;
+                }
+                struct pollfd pfd = { .fd = o->fd, .events = POLLIN };
+                return poll(&pfd, 1, 0) > 0 ? arg & MP_STREAM_POLL_RD : 0;
+            }
+            if (o->on_poll_mask) {
+                o->ready = o->on_poll_mask;
+                o->on_poll_mask = 0;
+                if (o->cb != NULL) {
+                    o->cb(o->ctx);
+                }
+                return 0;
+            }
+            #endif
+            if (o->change_direction) {
+                if (o->poll_count == 1) {
+                    return 0;
+                }
+                struct pollfd pfd = { .fd = o->fd, .events = POLLOUT };
+                return poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLOUT)
+                    ? arg & MP_STREAM_POLL_RD : 0;
+            }
+            if ((o->ready & arg) == 0 && o->fd >= 0) {
+                // Not ready by this stream's own answer: drain the fd so it stops
+                // satisfying the kernel poll() that the wait loop layers on top of it.
+                signal_stream_drain(o);
+            }
+            return o->ready & arg;
+
+        case MP_STREAM_GET_FILENO:
+            if (o->fd < 0) {
+                *errcode = MP_EINVAL;
+                return MP_STREAM_ERROR;
+            }
+            return o->fd;
+
+        case MP_STREAM_SET_EVENT_SOURCE: {
+            mp_stream_event_source_t *source = (mp_stream_event_source_t *)arg;
+            o->last_op = source->op;
+            switch (source->op) {
+                case MP_STREAM_EVENT_OP_REGISTER:
+                    o->cb = source->cb;
+                    o->ctx = source->ctx;
+                    ++o->arm_count;
+                    source->fd = o->fd;
+                    source->flags = o->change_direction ? 0 : MP_STREAM_EVENT_SOURCE_SIGNAL;
+                    if (o->fd >= 0) {
+                        source->flags |= MP_STREAM_EVENT_SOURCE_FD | MP_STREAM_EVENT_FD_DYNAMIC;
+                        source->fd_events = source->events;
+                    } else {
+                        source->fd_events = 0;
+                    }
+                    break;
+                case MP_STREAM_EVENT_OP_REFRESH:
+                    source->fd_events = o->change_direction && o->poll_count > 0
+                        ? MP_STREAM_POLL_WR : source->events;
+                    break;
+                case MP_STREAM_EVENT_OP_UNREGISTER:
+                    // arm_count is never 0 here: an Unregister is issued only for an entry
+                    // that is currently registered, and every Register that reached this
+                    // stream incremented it first.
+                    --o->arm_count;
+                    if (o->arm_count == 0) {
+                        o->cb = NULL;
+                        o->ctx = NULL;
+                    }
+                    break;
+            }
+            return 0;
+        }
+
+        default:
+            return 0;
+    }
+}
+
+static const mp_rom_map_elem_t signal_stream_locals_dict_table[] = {
+    { MP_ROM_QSTR(MP_QSTR_set_ready), MP_ROM_PTR(&signal_stream_set_ready_obj) },
+    { MP_ROM_QSTR(MP_QSTR_signal), MP_ROM_PTR(&signal_stream_signal_obj) },
+    { MP_ROM_QSTR(MP_QSTR_poll_count), MP_ROM_PTR(&signal_stream_poll_count_obj) },
+    { MP_ROM_QSTR(MP_QSTR_arm_count), MP_ROM_PTR(&signal_stream_arm_count_obj) },
+    { MP_ROM_QSTR(MP_QSTR_last_op), MP_ROM_PTR(&signal_stream_last_op_obj) },
+    #if MICROPY_UNIX_COVERAGE_GENERIC_SELECT
+    { MP_ROM_QSTR(MP_QSTR_on_wait), MP_ROM_PTR(&signal_stream_on_wait_obj) },
+    { MP_ROM_QSTR(MP_QSTR_on_poll), MP_ROM_PTR(&signal_stream_on_poll_obj) },
+    { MP_ROM_QSTR(MP_QSTR_wait_active), MP_ROM_PTR(&signal_stream_wait_active_obj) },
+    { MP_ROM_QSTR(MP_QSTR_set_degraded), MP_ROM_PTR(&signal_stream_set_degraded_obj) },
+    { MP_ROM_QSTR(MP_QSTR_watch_wait), MP_ROM_PTR(&signal_stream_watch_wait_obj) },
+    { MP_ROM_QSTR(MP_QSTR_wait_timeout), MP_ROM_PTR(&signal_stream_wait_timeout_obj) },
+    #endif
+    { MP_ROM_QSTR(MP_QSTR_register_source), MP_ROM_PTR(&signal_stream_register_source_obj) },
+    { MP_ROM_QSTR(MP_QSTR_write_fd), MP_ROM_PTR(&signal_stream_write_fd_obj) },
+    { MP_ROM_QSTR(MP_QSTR_drain_fd), MP_ROM_PTR(&signal_stream_drain_fd_obj) },
+    { MP_ROM_QSTR(MP_QSTR_close), MP_ROM_PTR(&signal_stream_close_obj) },
+};
+static MP_DEFINE_CONST_DICT(signal_stream_locals_dict, signal_stream_locals_dict_table);
+
+#if MICROPY_HAL_HAS_WAKE_OBJ
+// Makes this port report that it cannot create a wake primitive, so a thread claiming one
+// from here on is handed the backing-less object instead. Exposed only so a test can reach
+// the degraded path deliberately: the real trigger is descriptor or memory exhaustion,
+// which a test cannot produce without taking the harness around it down too.
+static mp_obj_t signal_stream_force_wake_obj_failure(mp_obj_t enable_in) {
+    mp_hal_wake_obj_force_open_failure = mp_obj_is_true(enable_in);
+    return mp_const_none;
+}
+MP_DEFINE_CONST_FUN_OBJ_1(mp_select_force_wake_obj_failure_obj, signal_stream_force_wake_obj_failure);
+#endif
+
+static const mp_stream_p_t signal_stream_p = {
+    .ioctl = signal_stream_ioctl,
+};
+
+MP_DEFINE_CONST_OBJ_TYPE(
+    mp_type_signal_stream,
+    MP_QSTR_SelectSignalStream,
+    MP_TYPE_FLAG_NONE,
+    make_new, signal_stream_make_new,
+    protocol, &signal_stream_p,
+    locals_dict, &signal_stream_locals_dict
+    );
+
+#endif // MICROPY_PY_SELECT_EVENT_SOURCE
 
 // str/bytes objects without a valid hash
 static const mp_obj_str_t str_no_hash_obj = {{&mp_type_str}, 0, 10, (const byte *)"0123456789"};

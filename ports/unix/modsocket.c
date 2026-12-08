@@ -153,6 +153,9 @@ static mp_uint_t socket_ioctl(mp_obj_t o_in, mp_uint_t request, uintptr_t arg, i
 
         #if MICROPY_PY_SELECT
         case MP_STREAM_POLL: {
+            if (self->fd < 0) {
+                return MP_STREAM_POLL_NVAL;
+            }
             mp_uint_t ret = 0;
             uint8_t pollevents = 0;
             if (arg & MP_STREAM_POLL_RD) {
