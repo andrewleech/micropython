@@ -124,7 +124,7 @@
 #define MP_MACHINE_I2C_FLAG_READ (0x01) // if not set then it's a write
 #define MP_MACHINE_I2C_FLAG_STOP (0x02)
 
-#if MICROPY_PY_MACHINE_I2C_TRANSFER_WRITE1
+#if MICROPY_PY_MACHINE_I2C_TRANSFER_WRITE1 || MICROPY_PY_MACHINE_I2C_NONBLOCKING
 // If set, the first mp_machine_i2c_buf_t in a transfer is a write.
 #define MP_MACHINE_I2C_FLAG_WRITE1 (0x04)
 #endif
@@ -145,8 +145,8 @@ typedef struct _machine_mem_obj_t {
     unsigned elem_size; // in bytes
 } machine_mem_obj_t;
 
-#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
-// Leading fields of the non-blocking state structs, shared by the setblocking,
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING || MICROPY_PY_MACHINE_I2C_NONBLOCKING
+// Leading fields of the SPI and I2C non-blocking state structs, shared by the setblocking,
 // flush and irq code.
 #define MP_MACHINE_NB_COMMON \
     uint8_t mode_nb; /* setblocking(False) in effect */ \
@@ -165,12 +165,38 @@ typedef struct _mp_machine_i2c_buf_t {
     uint8_t *buf;
 } mp_machine_i2c_buf_t;
 
+#if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+typedef enum {
+    MP_MACHINE_I2C_NB_IDLE = 0,
+    MP_MACHINE_I2C_NB_BUSY,
+    MP_MACHINE_I2C_NB_DONE,
+} mp_machine_i2c_nb_state_t;
+
+// One per peripheral, in static storage, returned by nb_get().
+// The backend sets `index` once and otherwise treats every field as read-only,
+// except that it passes `result` through mp_machine_i2c_nb_done().
+typedef struct _mp_machine_i2c_nb_t {
+    MP_MACHINE_NB_COMMON;
+    volatile uint8_t state; // mp_machine_i2c_nb_state_t
+    uint8_t index; // peripheral slot, < MICROPY_HW_MAX_I2C
+    int32_t result; // valid in DONE: 0 or -errno
+    // Transaction in flight (valid from nb_start until the hook runs).
+    uint8_t memaddr[4];
+    mp_machine_i2c_buf_t bufs[2];
+} mp_machine_i2c_nb_t;
+#endif
+
 // I2C protocol:
 // - init must be non-NULL
-// - start/stop/read/write can be NULL, meaning operation is not supported
+// - start/stop/read/write can be NULL, meaning operation is not supported;
+//   they must be NULL in a backend that has nb_get
 // - transfer must be non-NULL
 // - transfer_single only needs to be set if transfer=mp_machine_i2c_transfer_adaptor
 typedef struct _mp_machine_i2c_p_t {
+    #if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    // Must be first; a backend sets only .ioctl = mp_machine_i2c_stream_ioctl.
+    mp_stream_p_t stream;
+    #endif
     #if MICROPY_PY_MACHINE_I2C_TRANSFER_WRITE1
     bool transfer_supports_write1;
     #endif
@@ -182,7 +208,24 @@ typedef struct _mp_machine_i2c_p_t {
     int (*write)(mp_obj_base_t *obj, const uint8_t *src, size_t len);
     int (*transfer)(mp_obj_base_t *obj, uint16_t addr, size_t n, mp_machine_i2c_buf_t *bufs, unsigned int flags);
     int (*transfer_single)(mp_obj_base_t *obj, uint16_t addr, size_t len, uint8_t *buf, unsigned int flags);
+    #if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    // All NULL in a type without a non-blocking backend (SoftI2C).
+    // nb_start: called with state already BUSY and the roots stored. Returns 0 and
+    // later calls mp_machine_i2c_nb_done() exactly once, or returns -errno with the
+    // hardware untouched. n == 1, or n == 2 only as FLAG_WRITE1 | FLAG_READ | FLAG_STOP.
+    // nb_abort: any state, idempotent; releases the bus, no hook call afterwards.
+    mp_machine_i2c_nb_t *(*nb_get)(mp_obj_base_t * obj);
+    int (*nb_start)(mp_obj_base_t *obj, uint16_t addr, size_t n, mp_machine_i2c_buf_t *bufs, unsigned int flags);
+    void (*nb_abort)(mp_obj_base_t *obj);
+    #endif
 } mp_machine_i2c_p_t;
+
+#if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+void mp_machine_i2c_nb_done(mp_machine_i2c_nb_t *nb, int err); // ISR safe
+mp_uint_t mp_machine_i2c_stream_ioctl(mp_obj_t self_in, mp_uint_t request, uintptr_t arg, int *errcode);
+void mp_machine_i2c_nb_reconfigure(mp_obj_base_t *obj); // call first in make_new; extmod init and deinit call it
+void mp_machine_i2c_nb_soft_reset(void); // call once from the port soft-reset path
+#endif
 
 // SoftI2C object.
 typedef struct _mp_machine_soft_i2c_obj_t {
@@ -274,7 +317,7 @@ mp_uint_t mp_machine_spi_stream_ioctl(mp_obj_t obj, mp_uint_t request, uintptr_t
 
 #endif
 
-#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING || MICROPY_PY_MACHINE_I2C_NONBLOCKING
 #if MICROPY_PY_FRAMEBUF && !MICROPY_ENABLE_DYNRUNTIME
 mp_obj_t mp_framebuf_get_buffer_owner(mp_obj_t obj);
 #endif
@@ -296,8 +339,8 @@ extern const machine_mem_obj_t machine_mem8_obj;
 extern const machine_mem_obj_t machine_mem16_obj;
 extern const machine_mem_obj_t machine_mem32_obj;
 
-#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
-// Dispatch on the stream ioctl at the start of the type's protocol.
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING || MICROPY_PY_MACHINE_I2C_NONBLOCKING
+// Shared by SPI and I2C; dispatch on the stream ioctl at the start of the type's protocol.
 MP_DECLARE_CONST_FUN_OBJ_2(mp_machine_nb_setblocking_obj);
 MP_DECLARE_CONST_FUN_OBJ_1(mp_machine_nb_flush_obj);
 mp_uint_t mp_machine_nb_irq_trigger(mp_machine_nb_common_t *nb, mp_uint_t trigger);
