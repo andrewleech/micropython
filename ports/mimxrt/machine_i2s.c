@@ -487,6 +487,12 @@ static bool i2s_init(machine_i2s_obj_t *self) {
     }
 
     self->dma_channel = allocate_dma_channel();
+    if (self->dma_channel < 0) {
+        m_free(self->ring_buffer_storage);
+        self->ring_buffer_storage = NULL;
+        self->i2s_inst = NULL;
+        return false;
+    }
 
     DMAMUX_Init(DMAMUX);
     if (self->mode == TX) {
