@@ -1,0 +1,3 @@
+0 3 bytearray(b'abc') 1
+1 3 bytearray(b'abc') 2
+3 3 bytearray(b'abc') 4
