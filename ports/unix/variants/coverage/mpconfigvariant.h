@@ -33,6 +33,23 @@
 // Enable extra Unix features.
 #include "../mpconfigvariant_common.h"
 
+// Exercise event-source registration in the coverage build.
+#ifndef MICROPY_PY_SELECT_EVENT_SOURCE
+#define MICROPY_PY_SELECT_EVENT_SOURCE (1)
+#endif
+
+// Build the same coverage port with the generic select loop for its regressions.
+#if MICROPY_UNIX_COVERAGE_GENERIC_SELECT
+#undef MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
+#define MICROPY_PY_SELECT_POSIX_OPTIMISATIONS (0)
+#undef MICROPY_PY_SELECT_SELECT
+#define MICROPY_PY_SELECT_SELECT (1)
+int mp_coverage_select_prepare(void);
+void mp_coverage_select_wait(long timeout);
+#define MICROPY_PY_SELECT_EVENT_SOURCE_PREPARE() mp_coverage_select_prepare()
+#define MICROPY_PY_SELECT_EVENT_SOURCE_WAIT(timeout) mp_coverage_select_wait(timeout)
+#endif
+
 // Enable testing of split heap.
 #define MICROPY_GC_SPLIT_HEAP          (1)
 #define MICROPY_GC_SPLIT_HEAP_N_HEAPS  (4)

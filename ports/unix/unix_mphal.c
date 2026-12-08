@@ -65,10 +65,21 @@ static int set_cloexec_nonblock(int fd) {
 }
 #endif
 
+#if defined(MICROPY_UNIX_COVERAGE)
+// Exercise the degraded wake-object path without exhausting descriptors.
+bool mp_hal_wake_obj_force_open_failure;
+#endif
+
 // Open an eventfd or self-pipe, leaving the outputs untouched on failure.
 static bool open_wake_fds(int *rd_out, int *wr_out) {
     int rd = -1;
     int wr = -1;
+    #if defined(MICROPY_UNIX_COVERAGE)
+    if (mp_hal_wake_obj_force_open_failure) {
+        errno = EMFILE;
+        return false;
+    }
+    #endif
     #ifdef __linux__
     rd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     wr = rd;

@@ -113,6 +113,8 @@ jobs:
       run: tools/ci.sh unix_coverage_build
     - name: Run main test suite
       run: tools/ci.sh unix_coverage_run_tests
+    - name: Test generic select event sources
+      run: tools/ci.sh unix_coverage_generic_select_run_tests
     - name: Test merging .mpy files
       run: tools/ci.sh unix_coverage_run_mpy_merge_tests
     - name: Build native mpy modules

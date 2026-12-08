@@ -4,6 +4,7 @@ try:
     import select
     import ssl
     import io
+    import time
 except ImportError:
     print("SKIP")
     raise SystemExit
@@ -15,6 +16,7 @@ _MP_STREAM_POLL_WR = const(0x0004)
 _MP_STREAM_POLL_NVAL = const(0x0020)
 _MP_STREAM_POLL = const(3)
 _MP_STREAM_CLOSE = const(4)
+_MP_STREAM_GET_FILENO = const(10)
 
 
 # This self-signed key/cert pair is randomly generated and to be used for
@@ -73,6 +75,9 @@ class _Pipe(io.IOBase):
         self.last_poll_arg = None
         self.close_call_count = 0
 
+    def setblocking(self, flag):
+        self.blocking = flag
+
     def readinto(self, buf):
         if self.block_reads or len(self._other.write_buffers) == 0:
             return None
@@ -94,6 +99,9 @@ class _Pipe(io.IOBase):
         return len(buf)
 
     def ioctl(self, request, arg):
+        if request == _MP_STREAM_GET_FILENO:
+            return -1
+
         if request == _MP_STREAM_POLL:
             self.last_poll_arg = arg
             ret = 0
@@ -189,6 +197,31 @@ assert_poll(
     server_sock, server_io, _MP_STREAM_POLL_RD, None, _MP_STREAM_POLL_RD
 )  # Did not go to the socket, just consumed buffered data
 assert server_sock.read(3) == b"bar"
+server_io.block_reads = False
+
+# A partial encrypted record must not become readable after its bytes have
+# been consumed. Supplying the rest must allow the read to make progress.
+poller = select.poll()
+poller.register(server_sock, select.POLLIN)
+for blocking in (True, False):
+    server_sock.setblocking(blocking)
+    assert poller.poll(0) == []
+    start = time.ticks_ms()
+    assert poller.poll(30) == []
+    assert time.ticks_diff(time.ticks_ms(), start) >= 20
+    assert time.ticks_diff(time.ticks_ms(), start) < 1000
+
+    assert client_sock.write(b"partial record") == 14
+    record = client_io.write_buffers.pop(0)
+    client_io.write_buffers.append(record[:5])
+    assert poller.poll(0)[0][1] & select.POLLIN
+    assert server_sock.read(14) is None
+    assert poller.poll(0) == []
+    client_io.write_buffers.append(record[5:])
+    assert poller.poll(0)[0][1] & select.POLLIN
+    assert server_sock.read(14) == b"partial record"
+    assert poller.poll(0) == []
+poller.unregister(server_sock)
 
 
 # Polling on a closed socket errors out:
@@ -217,6 +250,10 @@ assert_raises(client_sock.read, 128)
 assert_poll(
     client_sock, client_io, _MP_STREAM_POLL_RD, None, _MP_STREAM_POLL_NVAL
 )  # Did not go to the socket
+poller = select.poll()
+poller.register(client_sock, select.POLLIN)
+assert poller.poll(0)[0][1] & _MP_STREAM_POLL_NVAL
+poller.unregister(client_sock)
 assert client_io.close_call_count == 1
 
 # Closing after a fatal handshake error does not close the transport twice.
