@@ -312,6 +312,18 @@ static uint32_t spi_get_source_freq(SPI_HandleTypeDef *spi) {
     #endif // STM32F0, STM32G0, STM32H
 }
 
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+uint32_t spi_get_baudrate(const spi_t *spi_obj) {
+    SPI_HandleTypeDef *spi = spi_obj->spi;
+    #if defined(STM32H5) || defined(STM32H7) || defined(STM32N6) || defined(STM32U5)
+    uint log_prescaler = (spi->Init.BaudRatePrescaler >> 28) + 1;
+    #else
+    uint log_prescaler = (spi->Init.BaudRatePrescaler >> 3) + 1;
+    #endif
+    return spi_get_source_freq(spi) >> log_prescaler;
+}
+#endif
+
 // sets the parameters in the SPI_InitTypeDef struct
 // if an argument is -1 then the corresponding parameter is not changed
 void spi_set_params(const spi_t *spi_obj, uint32_t prescale, int32_t baudrate,
@@ -511,6 +523,21 @@ int spi_init(const spi_t *self, bool enable_nss_pin) {
 }
 
 void spi_deinit(const spi_t *spi_obj) {
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+    int nb_error = spi_nb_shutdown(spi_obj);
+    if (nb_error) {
+        mp_raise_OSError(nb_error);
+    }
+    nb_error = spi_nb_legacy_enter(spi_obj, 1000);
+    if (nb_error) {
+        mp_raise_OSError(nb_error);
+    }
+    nb_error = spi_nb_shutdown(spi_obj);
+    if (nb_error) {
+        spi_nb_legacy_leave(spi_obj);
+        mp_raise_OSError(nb_error);
+    }
+    #endif
     SPI_HandleTypeDef *spi = spi_obj->spi;
     HAL_SPI_DeInit(spi);
     if (0) {
@@ -573,6 +600,9 @@ void spi_deinit(const spi_t *spi_obj) {
 
     #endif
     }
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+    spi_nb_legacy_leave(spi_obj);
+    #endif
 }
 
 void spi_deinit_all(void) {
@@ -616,7 +646,119 @@ static HAL_StatusTypeDef spi_wait_dma_finished(const spi_t *spi, uint32_t t_star
     return HAL_OK;
 }
 
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+static bool spi_stop_legacy_dma(const spi_t *self, const dma_descr_t *tx, const dma_descr_t *rx) {
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    SPI_HandleTypeDef *spi = self->spi;
+    __HAL_SPI_DISABLE(spi);
+    #if defined(STM32H5) || defined(STM32H7) || defined(STM32N6) || defined(STM32U5)
+    spi->Instance->IER = 0;
+    CLEAR_BIT(spi->Instance->CFG1, SPI_CFG1_TXDMAEN | SPI_CFG1_RXDMAEN);
+    #else
+    CLEAR_BIT(spi->Instance->CR2, SPI_CR2_TXDMAEN | SPI_CR2_RXDMAEN
+        | SPI_CR2_ERRIE | SPI_CR2_TXEIE | SPI_CR2_RXNEIE);
+    #endif
+    dma_nb_mask_irq(tx);
+    dma_nb_mask_irq(rx);
+    spi->hdmatx = NULL;
+    spi->hdmarx = NULL;
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+    int tx_error = dma_nb_stop(tx);
+    int rx_error = dma_nb_stop(rx);
+    if (tx_error || rx_error) {
+        dma_legacy_fault_pair(tx, rx, spi);
+        return false;
+    }
+    return true;
+}
+
+static HAL_StatusTypeDef spi_transfer_poll(const spi_t *self, size_t len,
+    const uint8_t *src, uint8_t *dest, uint32_t timeout) {
+    uint32_t start = HAL_GetTick();
+    uint32_t remaining = timeout;
+    do {
+        uint16_t chunk = MIN(len, 65535);
+        HAL_StatusTypeDef status;
+        if (dest == NULL) {
+            status = HAL_SPI_Transmit(self->spi, (uint8_t *)src, chunk, remaining);
+        } else if (src == NULL) {
+            status = HAL_SPI_Receive(self->spi, dest, chunk, remaining);
+        } else {
+            status = HAL_SPI_TransmitReceive(self->spi, (uint8_t *)src, dest, chunk, remaining);
+        }
+        if (status != HAL_OK) {
+            return status;
+        }
+        len -= chunk;
+        if (src != NULL) {
+            src += chunk;
+        }
+        if (dest != NULL) {
+            dest += chunk;
+        }
+        if (len != 0 && timeout != HAL_MAX_DELAY) {
+            uint32_t elapsed = HAL_GetTick() - start;
+            if (elapsed >= timeout) {
+                return HAL_TIMEOUT;
+            }
+            remaining = timeout - elapsed;
+        }
+    } while (len != 0);
+    return HAL_OK;
+}
+#endif
+
 void spi_transfer(const spi_t *self, size_t len, const uint8_t *src, uint8_t *dest, uint32_t timeout) {
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+    int nb_error = spi_nb_legacy_enter(self, timeout);
+    if (nb_error) {
+        mp_raise_OSError(nb_error);
+    }
+    #endif
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    const dma_descr_t *legacy_tx = NULL;
+    const dma_descr_t *legacy_rx = NULL;
+    bool poll_dma_conflict = false;
+    if (len != 1 && query_irq() != IRQ_STATE_DISABLED) {
+        if (dest == NULL || src != NULL || self->spi->Init.Mode == SPI_MODE_MASTER) {
+            legacy_tx = self->tx_dma_descr;
+        }
+        if (dest != NULL) {
+            legacy_rx = self->rx_dma_descr;
+        }
+        int error;
+        #if MICROPY_PY_MACHINE_SPI
+        if (__get_IPSR() == 0) {
+            nlr_buf_t nlr;
+            if (nlr_push(&nlr) == 0) {
+                error = dma_legacy_claim_pair(legacy_tx, legacy_rx, self->spi);
+                nlr_pop();
+            } else {
+                spi_nb_legacy_leave(self);
+                nlr_jump(nlr.ret_val);
+            }
+        } else
+        #endif
+        {
+            error = dma_legacy_claim_pair(legacy_tx, legacy_rx, self->spi);
+        }
+        if (error) {
+            bool cannot_wait = __get_IPSR() != 0;
+            #if __CORTEX_M >= 0x03
+            cannot_wait = cannot_wait || __get_BASEPRI() != 0 || __get_FAULTMASK() != 0;
+            #endif
+            if (error == MP_EBUSY || (cannot_wait && error == MP_EAGAIN)) {
+                poll_dma_conflict = true;
+                legacy_tx = legacy_rx = NULL;
+            } else {
+                #if MICROPY_PY_MACHINE_SPI
+                spi_nb_legacy_leave(self);
+                #endif
+                mp_raise_OSError(error);
+            }
+        }
+    }
+    #endif
     // Note: there seems to be a problem sending 1 byte using DMA the first
     // time directly after the SPI/DMA is initialised.  The cause of this is
     // unknown but we sidestep the issue by using polling for 1 byte transfer.
@@ -626,6 +768,12 @@ void spi_transfer(const spi_t *self, size_t len, const uint8_t *src, uint8_t *de
     HAL_StatusTypeDef status;
     void *odest = dest; // Original values of dest & len
     size_t olen = len;
+
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    if (poll_dma_conflict) {
+        status = spi_transfer_poll(self, len, src, dest, timeout);
+    } else
+    #endif
 
     if (dest == NULL) {
         // send only
@@ -651,7 +799,18 @@ void spi_transfer(const spi_t *self, size_t len, const uint8_t *src, uint8_t *de
                 len -= l;
                 src += l;
             } while (len);
-            dma_deinit(self->tx_dma_descr);
+            #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+            bool stopped = status == HAL_OK || spi_stop_legacy_dma(self, legacy_tx, legacy_rx);
+            if (!stopped) {
+                status = HAL_ERROR;
+            } else
+            #endif
+            {
+                dma_deinit(self->tx_dma_descr);
+            }
+            #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+            self->spi->hdmatx = NULL;
+            #endif
         }
     } else if (src == NULL) {
         // receive only
@@ -683,10 +842,27 @@ void spi_transfer(const spi_t *self, size_t len, const uint8_t *src, uint8_t *de
                 len -= l;
                 dest += l;
             } while (len);
-            if (self->spi->hdmatx != NULL) {
-                dma_deinit(self->tx_dma_descr);
+            #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+            bool had_tx = self->spi->hdmatx != NULL;
+            bool stopped = status == HAL_OK || spi_stop_legacy_dma(self, legacy_tx, legacy_rx);
+            if (!stopped) {
+                status = HAL_ERROR;
+            } else
+            #endif
+            {
+                #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+                if (had_tx) {
+                #else
+                if (self->spi->hdmatx != NULL) {
+                    #endif
+                    dma_deinit(self->tx_dma_descr);
+                }
+                dma_deinit(self->rx_dma_descr);
             }
-            dma_deinit(self->rx_dma_descr);
+            #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+            self->spi->hdmatx = NULL;
+            self->spi->hdmarx = NULL;
+            #endif
             dma_unprotect_rx_region(odest, olen);
         }
     } else {
@@ -716,11 +892,29 @@ void spi_transfer(const spi_t *self, size_t len, const uint8_t *src, uint8_t *de
                 src += l;
                 dest += l;
             } while (len);
-            dma_deinit(self->tx_dma_descr);
-            dma_deinit(self->rx_dma_descr);
+            #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+            bool stopped = status == HAL_OK || spi_stop_legacy_dma(self, legacy_tx, legacy_rx);
+            if (!stopped) {
+                status = HAL_ERROR;
+            } else
+            #endif
+            {
+                dma_deinit(self->tx_dma_descr);
+                dma_deinit(self->rx_dma_descr);
+            }
+            #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+            self->spi->hdmatx = NULL;
+            self->spi->hdmarx = NULL;
+            #endif
             dma_unprotect_rx_region(odest, olen);
         }
     }
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    dma_legacy_release_pair(legacy_tx, legacy_rx, self->spi);
+    #endif
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+    spi_nb_legacy_leave(self);
+    #endif
 
     if (status != HAL_OK) {
         mp_hal_raise(status);
@@ -829,7 +1023,18 @@ static int spi_proto_ioctl(void *self_in, uint32_t cmd) {
     spi_proto_cfg_t *self = (spi_proto_cfg_t *)self_in;
 
     switch (cmd) {
-        case MP_SPI_IOCTL_INIT:
+        case MP_SPI_IOCTL_INIT: {
+            #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+            int nb_error = spi_nb_legacy_enter(self->spi, 1000);
+            if (nb_error) {
+                return -nb_error;
+            }
+            nb_error = spi_nb_reconfigure(self->spi);
+            if (nb_error) {
+                spi_nb_legacy_leave(self->spi);
+                return -nb_error;
+            }
+            #endif
             self->spi->spi->Init.Mode = SPI_MODE_MASTER;
             self->spi->spi->Init.Direction = SPI_DIRECTION_2LINES;
             self->spi->spi->Init.NSS = SPI_NSS_SOFT;
@@ -837,7 +1042,12 @@ static int spi_proto_ioctl(void *self_in, uint32_t cmd) {
             self->spi->spi->Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
             spi_set_params(self->spi, 0xffffffff, self->baudrate,
                 self->polarity, self->phase, self->bits, self->firstbit);
-            return spi_init(self->spi, false);
+            int result = spi_init(self->spi, false);
+            #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+            spi_nb_legacy_leave(self->spi);
+            #endif
+            return result;
+        }
 
         case MP_SPI_IOCTL_DEINIT:
             spi_deinit(self->spi);

@@ -1,0 +1,9 @@
+blocking loopback
+dma progress, poll, callback
+tx retained
+rx retained
+cancel and reuse
+async stream reads
+reader writer progress
+blocking mode restored
+closed SPI
