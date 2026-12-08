@@ -29,6 +29,7 @@
 
 #include "py/mphal.h"
 #include "py/obj.h"
+#include "py/stream.h"
 
 #if MICROPY_PY_MACHINE_SPI || MICROPY_PY_MACHINE_SOFTSPI
 #include "drivers/bus/spi.h"
@@ -144,6 +145,19 @@ typedef struct _machine_mem_obj_t {
     unsigned elem_size; // in bytes
 } machine_mem_obj_t;
 
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+// Leading fields of the non-blocking state structs, shared by the setblocking,
+// flush and irq code.
+#define MP_MACHINE_NB_COMMON \
+    uint8_t mode_nb; /* setblocking(False) in effect */ \
+    uint8_t irq_trigger; \
+    uint8_t irq_pending
+
+typedef struct {
+    MP_MACHINE_NB_COMMON;
+} mp_machine_nb_common_t;
+#endif
+
 #if MICROPY_PY_MACHINE_I2C || MICROPY_PY_MACHINE_SOFTI2C
 
 typedef struct _mp_machine_i2c_buf_t {
@@ -181,14 +195,93 @@ typedef struct _mp_machine_soft_i2c_obj_t {
 
 #endif
 
-#if MICROPY_PY_MACHINE_SPI || MICROPY_PY_MACHINE_SOFTSPI
+#if MICROPY_PY_MACHINE_SPI || MICROPY_PY_MACHINE_SOFTSPI || MICROPY_PY_MACHINE_SPI_NONBLOCKING
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+typedef enum {
+    NB_IDLE, NB_STARTING, NB_ACTIVE, NB_HW_DONE, NB_HW_ERROR, NB_REAPING, NB_FAULT,
+} mp_machine_spi_nb_state_t;
+
+typedef enum {
+    NB_KIND_TX, NB_KIND_RX_KICK, NB_KIND_DUPLEX,
+} mp_machine_spi_nb_kind_t;
+
+typedef struct {
+    MP_MACHINE_NB_COMMON;
+    volatile uint8_t state;
+    uint8_t kind, closed, abort_requested, irq_busy, system_user, external_busy, capture_ready, capture_busy, capture_vstr;
+    int8_t hw_error, tx_error, rx_error;
+    void *starter;
+    uint32_t deadline_ms;
+    size_t cap_len, cap_pos;
+    uint8_t *cap_data;
+    size_t index;
+} mp_machine_spi_nb_t;
+
+typedef struct {
+    const uint8_t *src;
+    uint8_t *dst;
+    size_t len;
+    uint8_t kind, fill, capture_vstr;
+} mp_machine_spi_nb_xfer_t;
+#endif
 
 // SPI protocol.
+//
+// mp_stream_p_t is embedded as the first member so that the single
+// `protocol` type slot can serve both the machine-SPI dispatch
+// (init/deinit/transfer) and, for SPI types that fill in the embedded
+// stream's read/write/ioctl, the generic stream dispatch used by
+// mp_get_stream_raise() (py/stream.c) and asyncio.Stream. A designated
+// initializer that omits `.stream` leaves it zeroed, so mp_get_stream_raise()
+// correctly reports "stream operation not supported" for SPI types that do
+// not implement the stream protocol.
 typedef struct _mp_machine_spi_p_t {
+    mp_stream_p_t stream;
     void (*init)(mp_obj_base_t *obj, size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args);
     void (*deinit)(mp_obj_base_t *obj); // can be NULL
     void (*transfer)(mp_obj_base_t *obj, size_t len, const uint8_t *src, uint8_t *dest);
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    mp_machine_spi_nb_t *(*nb_get)(mp_obj_base_t * obj);
+    size_t (*nb_index)(mp_obj_base_t *obj);
+    int (*nb_validate)(mp_obj_base_t *obj, const mp_machine_spi_nb_xfer_t *xfer);
+    void (*nb_prepare)(mp_obj_base_t *obj, const mp_machine_spi_nb_xfer_t *xfer);
+    int (*nb_claim)(mp_obj_base_t *obj, const mp_machine_spi_nb_xfer_t *xfer);
+    int (*nb_start)(mp_obj_base_t *obj, const mp_machine_spi_nb_xfer_t *xfer);
+    int (*nb_abort)(mp_obj_base_t *obj);
+    int (*nb_finish)(mp_obj_base_t *obj);
+    int (*nb_quiesce)(mp_obj_base_t *obj, uint32_t timeout_ms);
+    int (*nb_poll)(mp_obj_base_t *obj);
+    bool (*nb_in_irq)(mp_obj_base_t *obj);
+    bool (*nb_irqs_disabled)(mp_obj_base_t *obj);
+    int (*nb_bind_system_user)(mp_obj_base_t *obj);
+    bool nb_managed_lifetime;
+    #endif
 } mp_machine_spi_p_t;
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+void mp_machine_spi_nb_hardware_done(mp_machine_spi_nb_t *nb, int error);
+int mp_machine_spi_nb_service(mp_obj_base_t *obj);
+void mp_machine_spi_nb_set_shutdown(bool shutdown);
+int mp_machine_spi_nb_reset(mp_obj_base_t *obj);
+int mp_machine_spi_nb_reconfigure(mp_obj_base_t *obj);
+int mp_machine_spi_nb_shutdown(mp_obj_base_t *obj);
+void mp_machine_spi_bind_system_user(mp_obj_base_t *obj);
+mp_uint_t mp_machine_spi_stream_read(mp_obj_t obj, void *buf, mp_uint_t size, int *errcode);
+mp_uint_t mp_machine_spi_stream_write(mp_obj_t obj, const void *buf, mp_uint_t size, int *errcode);
+mp_uint_t mp_machine_spi_stream_ioctl(mp_obj_t obj, mp_uint_t request, uintptr_t arg, int *errcode);
+#endif
+
+#endif
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+#if MICROPY_PY_FRAMEBUF && !MICROPY_ENABLE_DYNRUNTIME
+mp_obj_t mp_framebuf_get_buffer_owner(mp_obj_t obj);
+#endif
+bool mp_machine_nb_owned(mp_obj_t obj, bool writable);
+#endif
+
+#if MICROPY_PY_MACHINE_SOFTSPI
 
 // SoftSPI object.
 typedef struct _mp_machine_soft_spi_obj_t {
@@ -202,6 +295,20 @@ typedef struct _mp_machine_soft_spi_obj_t {
 extern const machine_mem_obj_t machine_mem8_obj;
 extern const machine_mem_obj_t machine_mem16_obj;
 extern const machine_mem_obj_t machine_mem32_obj;
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+// Dispatch on the stream ioctl at the start of the type's protocol.
+MP_DECLARE_CONST_FUN_OBJ_2(mp_machine_nb_setblocking_obj);
+MP_DECLARE_CONST_FUN_OBJ_1(mp_machine_nb_flush_obj);
+mp_uint_t mp_machine_nb_irq_trigger(mp_machine_nb_common_t *nb, mp_uint_t trigger);
+mp_uint_t mp_machine_nb_irq_info(mp_machine_nb_common_t *nb, mp_uint_t info);
+
+// Pieces of the generic SPI type that SPI types with their own locals dict reuse.
+mp_obj_t mp_machine_spi_init(size_t n_args, const mp_obj_t *args, mp_map_t *kw_args);
+mp_obj_t mp_machine_spi_close(mp_obj_t self_in);
+MP_DECLARE_CONST_FUN_OBJ_1(mp_machine_spi_cancel_read_obj);
+MP_DECLARE_CONST_FUN_OBJ_KW(mp_machine_spi_irq_obj);
+#endif
 
 #if MICROPY_PY_MACHINE_MEM_BACKUP
 MP_DECLARE_CONST_FUN_OBJ_VAR_BETWEEN(machine_mem_backup_fun_obj);
@@ -284,6 +391,8 @@ void mp_machine_i2c_target_deinit_all(void);
 
 #if MICROPY_PY_MACHINE_SPI
 mp_obj_t mp_machine_spi_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args);
+#endif
+#if MICROPY_PY_MACHINE_SPI || MICROPY_PY_MACHINE_SPI_NONBLOCKING
 MP_DECLARE_CONST_FUN_OBJ_VAR_BETWEEN(mp_machine_spi_read_obj);
 MP_DECLARE_CONST_FUN_OBJ_VAR_BETWEEN(mp_machine_spi_readinto_obj);
 MP_DECLARE_CONST_FUN_OBJ_2(mp_machine_spi_write_obj);
