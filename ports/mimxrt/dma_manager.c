@@ -26,6 +26,7 @@
 
 #include <stdbool.h>
 #include "py/mpconfig.h"
+#include "py/mphal.h"
 #include "fsl_edma.h"
 #include "dma_manager.h"
 
@@ -46,27 +47,61 @@ static bool dma_initialized = false;
 
 // allocate_channel(): retrieve an available channel. Return the number or -1
 int allocate_dma_channel(void) {
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING || MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    #endif
+    int channel = -1;
     for (int i = 0; i < ARRAY_SIZE(channel_list); i++) {
-        if (channel_list[i] == false) { // Channel available
+        if (!channel_list[i]) {
             channel_list[i] = true;
-            return i;
+            channel = i;
+            break;
         }
     }
-    return -1;
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING || MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+    #endif
+    return channel;
+}
+
+int dma_available_channels(void) {
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING || MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    #endif
+    int count = 0;
+    for (int i = 0; i < ARRAY_SIZE(channel_list); ++i) {
+        count += !channel_list[i];
+    }
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING || MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+    #endif
+    return count;
 }
 
 // free_channel(n): Declare channel as free
 void free_dma_channel(int n) {
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING || MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    #endif
     if (n >= 0 && n < ARRAY_SIZE(channel_list)) {
         channel_list[n] = false;
     }
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING || MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+    #endif
 }
 
 void dma_init(void) {
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING || MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    #endif
     if (!dma_initialized) {
         edma_config_t dmaConfig;
         EDMA_GetDefaultConfig(&dmaConfig);
         EDMA_Init(DMA0, &dmaConfig);
         dma_initialized = true;
     }
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING || MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+    #endif
 }

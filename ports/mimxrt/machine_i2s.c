@@ -709,7 +709,22 @@ static machine_i2s_obj_t *mp_machine_i2s_make_new_instance(mp_int_t i2s_id) {
 static void mp_machine_i2s_deinit(machine_i2s_obj_t *self) {
     // use self->i2s_inst as in indication that I2S object has already been de-initialized
     if (self->i2s_inst != NULL) {
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+        mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+        EDMA_StopTransfer(&self->edmaHandle);
+        unsigned spins = 1000000;
+        while ((DMA0->TCD[self->dma_channel].CSR & DMA_CSR_ACTIVE_MASK) && --spins) {
+        }
+        if (!spins) {
+            NVIC_SystemReset();
+        }
+        #endif
         EDMA_AbortTransfer(&self->edmaHandle);
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+        DMA0->CINT = self->dma_channel;
+        DMA0->CERR = self->dma_channel;
+        DMAMUX_DisableChannel(DMAMUX, self->dma_channel);
+        #endif
 
         if (self->mode == TX) {
             SAI_TxSetChannelFIFOMask(self->i2s_inst, 0);
@@ -727,6 +742,9 @@ static void mp_machine_i2s_deinit(machine_i2s_obj_t *self) {
         free_dma_channel(self->dma_channel);
         m_free(self->ring_buffer_storage);
         self->i2s_inst = NULL;  // flag object as de-initialized
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+        MICROPY_END_ATOMIC_SECTION(irq_state);
+        #endif
     }
 }
 

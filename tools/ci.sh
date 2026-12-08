@@ -363,6 +363,8 @@ function ci_mimxrt_build {
     make ${MAKEOPTS} -C ports/mimxrt BOARD=TEENSY40 USER_C_MODULES=../../examples/usercmodule
     make ${MAKEOPTS} -C ports/mimxrt BOARD=MIMXRT1060_EVK submodules
     make ${MAKEOPTS} -C ports/mimxrt BOARD=MIMXRT1060_EVK CFLAGS_EXTRA=-DMICROPY_HW_USB_MSC=1
+    make ${MAKEOPTS} -C ports/mimxrt BOARD=SEEED_ARCH_MIX submodules
+    make ${MAKEOPTS} -C ports/mimxrt BOARD=SEEED_ARCH_MIX MICROPY_PY_MACHINE_SPI_NONBLOCKING=1
 }
 
 ########################################################################################
