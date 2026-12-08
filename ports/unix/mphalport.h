@@ -46,6 +46,13 @@
         MP_THREAD_GIL_ENTER(); \
     } while (0)
 
+#if MICROPY_HAL_HAS_WAKE_OBJ
+// Returns this thread's claimed wake object, if any, for another thread to claim.
+// Called from mp_thread_finish(); never from a wait, since a wake object is held for a
+// thread's whole lifetime rather than borrowed per wait.
+void mp_hal_wake_obj_release_this_thread(void);
+#endif
+
 // The port provides `mp_hal_stdio_mode_raw()` and `mp_hal_stdio_mode_orig()`.
 #define MICROPY_HAL_HAS_STDIO_MODE_SWITCH (1)
 
@@ -130,6 +137,9 @@ void mp_hal_wake_event_wait_ms(mp_uint_t timeout_ms);
 // As above with a timeval, for sub-millisecond resolution; NULL waits with no
 // timeout.  Returns 0 on timeout, or -1 with errno EINTR if cut short.
 int mp_hal_wake_event_wait_tv(struct timeval *tv);
+
+// mp_hal_wake_event_fd() and mp_hal_wake_event_drain() are declared in py/mphal.h, behind
+// MICROPY_HAL_WAKE_EVENT_HAS_POSIX_FD, because extmod/modselect.c calls them.
 
 #if MICROPY_PY_BLUETOOTH
 enum {
