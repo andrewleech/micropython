@@ -519,3 +519,64 @@ Event Loop
 
     Call the current exception handler.  The argument *context* is passed through and
     is a dictionary containing keys: ``'message'``, ``'exception'``, ``'future'``.
+
+Profiling
+---------
+
+The optional ``asyncio.profile`` module measures how long each task step and each
+I/O readiness poll takes.  It is not part of the default ``asyncio`` frozen module
+and must be frozen in or copied to the filesystem.  A manifest enables it with
+``include("$(MPY_DIR)/extmod/asyncio", profile=True)``.
+
+Nothing is measured, and the normal event loop is unchanged, until the profiler is
+enabled.  It replaces the loop with a profiled copy for later runs, so call
+:func:`profile.enable` before :func:`asyncio.run` or ``Loop.run_forever()``::
+
+    import asyncio, asyncio.profile
+
+    asyncio.profile.enable(threshold_us=1000)
+    asyncio.run(main())
+    asyncio.profile.report()
+
+Each step of a task (one ``send`` or ``throw`` of its coroutine) is timed with
+:func:`time.ticks_us` and added to the count, total and maximum of the coroutine's
+function name.  Each poll sweep is timed separately for the ``select`` call and for
+the handling of the streams it reported ready.  A sweep with a timeout also
+records its overshoot, the time beyond the requested wait.  The report prints these
+as tables, with the share of the time in the loop spent in task steps, polling,
+idle in a wait, and other (the loop itself and the profiler).
+
+.. function:: profile.enable(threshold_us=0, tasks=32, ring=64)
+
+    Use the profiled loop for the next run.  Steps and sweeps taking at least
+    *threshold_us* are also written, with a timestamp, to a ring of the last *ring*
+    records; shorter ones only update the counters.  Counters are kept for *tasks*
+    names, the last slot holds all others as ``(other)``.  The threshold saves
+    storage, not the cost of reading the clock twice per step.  The profiler does
+    not allocate while the loop runs, except once for each new coroutine to look up
+    its name.  Step times of such a coroutine started with the heap locked are
+    counted under ``(other)``.
+
+.. function:: profile.disable()
+
+    Use the normal loop for the next run.  The measurements are kept.
+
+.. function:: profile.reset()
+
+    Clear the counters and the ring.
+
+.. function:: profile.report(file=None, ring=False)
+
+    Print the tables to *file* (default ``sys.stdout``), and the ring records if
+    *ring* is true.
+
+.. function:: profile.stats()
+              profile.poll_stats()
+              profile.records()
+              profile.wall_ms()
+
+    The measurements as Python objects: ``(name, count, total_us, max_us)`` for
+    each task name, the poll counters as a dictionary, the ring records and the
+    milliseconds spent in the profiled loop.
+
+Times use ``ticks_us``, so ring timestamps wrap after about 18 minutes.
