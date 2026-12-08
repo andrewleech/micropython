@@ -42,6 +42,9 @@
 #include "extmod/virtpin.h"
 #include "modmachine.h"
 #include "drivers/bus/spi.h"
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING && defined(STM32_HAL_H)
+#include "spi.h"
+#endif
 
 #include "lib/wiznet5k/Ethernet/wizchip_conf.h"
 
@@ -850,8 +853,6 @@ static mp_obj_t wiznet5k_make_new(const mp_obj_type_t *type, size_t n_args, size
     mp_hal_pin_obj_t pin_intn = (mp_hal_pin_obj_t)NULL;
     bool use_interrupt = false;
 
-    // Bring down interface while configuring
-    wiznet5k_obj.netif.flags = 0;
     #endif
 
     #ifdef MICROPY_HW_WIZNET_SPI_ID
@@ -868,13 +869,38 @@ static mp_obj_t wiznet5k_make_new(const mp_obj_type_t *type, size_t n_args, size
             MP_ROM_QSTR(MP_QSTR_miso), mp_pin_make_new(NULL, 1, 0, &miso_obj),
             MP_ROM_QSTR(MP_QSTR_mosi), mp_pin_make_new(NULL, 1, 0, &mosi_obj),
         };
-        spi = MP_OBJ_TO_PTR(MP_OBJ_TYPE_GET_SLOT(&machine_spi_type, make_new)((mp_obj_t)&machine_spi_type, 2, 3, args));
 
         cs = mp_hal_get_pin_obj(mp_pin_make_new(NULL, 1, 0, (mp_obj_t[]) {MP_OBJ_NEW_SMALL_INT(MICROPY_HW_WIZNET_PIN_CS)}));
         rst = mp_hal_get_pin_obj(mp_pin_make_new(NULL, 1, 0, (mp_obj_t[]) {MP_OBJ_NEW_SMALL_INT(MICROPY_HW_WIZNET_PIN_RST)}));
         #if WIZNET5K_WITH_LWIP_STACK && defined(MICROPY_HW_WIZNET_PIN_INTN)
         pin_intn = mp_hal_get_pin_obj(mp_pin_make_new(NULL, 1, 0, (mp_obj_t[]) {MP_OBJ_NEW_SMALL_INT(MICROPY_HW_WIZNET_PIN_INTN)}));
         use_interrupt = true;
+        #endif
+
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && defined(STM32_HAL_H)
+        spi_system_user_reserve(args[0]);
+        #elif MICROPY_PY_MACHINE_SPI_NONBLOCKING
+        // Ports adding non-blocking hardware SPI must reserve it before construction.
+        if (((const mp_machine_spi_p_t *)MP_OBJ_TYPE_GET_SLOT(&machine_spi_type, protocol))->nb_start != NULL) {
+            mp_raise_OSError(MP_EOPNOTSUPP);
+        }
+        #endif
+        #if WIZNET5K_WITH_LWIP_STACK
+        // Stop polling before reconfiguring SPI.
+        wiznet5k_obj.netif.flags = 0;
+        #endif
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && defined(STM32_HAL_H)
+        nlr_buf_t nlr;
+        if (nlr_push(&nlr) == 0) {
+            spi = MP_OBJ_TO_PTR(MP_OBJ_TYPE_GET_SLOT(&machine_spi_type, make_new)((mp_obj_t)&machine_spi_type, 2, 3, args));
+            nlr_pop();
+            spi_system_user_commit(args[0]);
+        } else {
+            spi_system_user_cancel(args[0]);
+            nlr_jump(nlr.ret_val);
+        }
+        #else
+        spi = MP_OBJ_TO_PTR(MP_OBJ_TYPE_GET_SLOT(&machine_spi_type, make_new)((mp_obj_t)&machine_spi_type, 2, 3, args));
         #endif
 
     } else
@@ -896,6 +922,14 @@ static mp_obj_t wiznet5k_make_new(const mp_obj_type_t *type, size_t n_args, size
         }
         #endif
     }
+
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    mp_machine_spi_bind_system_user(spi);
+    #endif
+    #if WIZNET5K_WITH_LWIP_STACK
+    // Bring down interface while configuring.
+    wiznet5k_obj.netif.flags = 0;
+    #endif
 
     mp_hal_pin_output(cs);
     mp_hal_pin_output(rst);
