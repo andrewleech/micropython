@@ -40,6 +40,10 @@ Core functions
 
     Returns the corresponding `Task` object.
 
+    If task priorities are enabled, *priority* can be given to select the
+    priority level of the task, see `Task priority`_.  This is a MicroPython
+    extension.
+
 .. function:: current_task()
 
     Return the `Task` object associated with the currently running task.
@@ -111,6 +115,88 @@ class Task
     Cancel the task by injecting ``asyncio.CancelledError`` into it.  The task may
     ignore this exception.  Cleanup code may be run by trapping it, or via
     ``try ... finally``.
+
+.. attribute:: Task.prio
+
+    The priority level of the task.  This is only available if task priorities
+    are enabled.  The level is set when the task is created and must not be
+    changed.
+
+Task priority
+-------------
+
+Tasks can have a priority level.  This is a MicroPython extension.  When the
+built-in ``_asyncio`` module is used, priorities are available if MicroPython
+is built with the ``MICROPY_PY_ASYNCIO_PRIORITY`` build option, which is
+disabled by default.  The Python task implementation always supports priorities.
+When priorities are unavailable, `create_task` has no *priority* argument and
+``asyncio.HIGH``, ``asyncio.NORMAL`` and ``asyncio.LOW`` are not defined.
+Use ``hasattr(asyncio, "HIGH")`` to check whether priorities are available.
+
+The *priority* argument of `create_task` and `Loop.create_task` selects the level
+of the new task.  The levels are:
+
+.. data:: HIGH
+          NORMAL
+          LOW
+
+    The priority levels, with the values 0, 1 and 2.  A smaller number is more
+    urgent.  Tasks created without *priority* have the level ``NORMAL``,
+    including the coroutine passed to `run` and the tasks that `wait_for` and
+    `gather` create internally.
+
+The scheduler uses strict priority.  It runs a task of the most urgent level
+that has a runnable task.  A task is runnable when it was scheduled to run, or
+when the time it sleeps until has passed, or when the event it waits for has
+happened (an `Event` or `ThreadSafeFlag` is set, a `Lock` is released, a task it
+waits for completes, or a stream it waits for is ready).  Tasks of a lower
+level only run when no task of a more urgent level is runnable.  Tasks of the
+same level run in the order in which they became runnable.
+
+Tasks are not preempted.  A task that becomes runnable while another task runs
+does not interrupt it: the new task runs when the running task waits.  A task
+that does not wait delays every other task whatever its level.
+
+Priorities have the following limitations:
+
+* A task that is always runnable prevents all tasks of lower levels from
+  running.  For example a ``NORMAL`` task that never waits for a timer, event or
+  stream starves every ``LOW`` task, and a ``HIGH`` task that does this starves
+  the ``NORMAL`` main task as well.  A task that wakes up often with little
+  work, for example by sleeping for a short time in a loop, has the same effect
+  on the less urgent levels.
+
+* There is no priority inheritance.  If a ``HIGH`` task waits for a `Lock` or
+  an `Event` that a ``LOW`` task releases, it waits for as long as the ``LOW``
+  task does not run, which can be as long as there are runnable tasks of a more
+  urgent level.
+
+* Tasks that wait for a `Lock` get it in the order in which they started
+  waiting, whatever their level.  The level only decides when a task that has
+  been woken runs.
+
+* A task keeps the level it was created with.  Waking a task, waiting for a
+  task, or cancelling a task does not change its level.
+
+Example::
+
+    import asyncio
+
+    async def worker(name):
+        for i in range(2):
+            print(name, i)
+            await asyncio.sleep_ms(0)
+
+    async def main():
+        low = asyncio.create_task(worker("low"), priority=asyncio.LOW)
+        asyncio.create_task(worker("normal"))
+        asyncio.create_task(worker("high"), priority=asyncio.HIGH)
+        await low
+
+    asyncio.run(main())
+
+This prints ``high 0``, ``high 1``, ``normal 0``, ``normal 1``, ``low 0`` and
+``low 1``, each on its own line.
 
 class Event
 -----------
