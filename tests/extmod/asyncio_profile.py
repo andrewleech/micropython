@@ -72,7 +72,7 @@ async def trigger(stream):
 
 
 async def main():
-    # Sleeps with nothing else running: the wait time is mostly idle time.
+    # Sleeps with nothing else running, producing timed waits.
     await asyncio.create_task(sleeper())
     # Steps with a known minimum duration, and one name for several tasks.
     await asyncio.gather(busy(4), worker(), worker(), worker())
@@ -93,9 +93,8 @@ print("busy max", 3000 <= rows["busy"][2] <= rows["busy"][1])
 print("sleeper short", rows["sleeper"][1] < rows["busy"][1])
 
 p = prof.poll_stats()
-idle = p["wait_us"] - p["overshoot_us"]
 print("sweeps", p["sweeps"] >= 4, p["waits"] >= 3)
-print("idle", 45000 <= idle < 2000000, 0 <= p["overshoot_us"] <= p["wait_us"])
+print("wait", 45000 <= p["wait_us"] < 2000000, 0 <= p["wait_max"] <= p["wait_us"])
 print("dispatch", p["dispatches"] >= 1, p["ready"] >= 1, p["dispatch_max"] <= p["dispatch_us"])
 print("sweep max", 0 <= p["sweep_max"] <= p["sweep_us"])
 
@@ -108,7 +107,7 @@ print("wall", 60000 <= wall < 2000000, used <= wall + 2000)
 # Only steps at or above the threshold are in the ring.
 recs = prof.records()
 tasks = [r for r in recs if r[2] == "task"]
-print("records", all(r[1] >= 2000 for r in recs), [r[3] for r in tasks].count("busy"))
+print("records", all(r[1] + r[4] >= 2000 for r in recs), [r[3] for r in tasks].count("busy"))
 print("times", [r[0] for r in recs] == sorted(r[0] for r in recs))
 
 # The report prints the task and poll rows and the shares.
@@ -124,7 +123,7 @@ for word in (
     "dispatch",
     "wall",
     "tasks",
-    "idle",
+    "wait",
     "other",
 ):
     print(word, word in text)
@@ -140,7 +139,7 @@ asyncio.run(busy(10))
 recs = prof.records()
 print("ring", len(recs), recs[-1][2:4] == ("task", "busy"))
 
-# A wait with no timer, only a stream to wait for, has no overshoot.
+# A wait with no timer, only a stream to wait for, is included in wait time.
 prof.enable(threshold_us=1 << 30)
 asyncio.run(asyncio.StreamReader(TimedStream()).read(1))
 p = prof.poll_stats()
@@ -148,8 +147,7 @@ print(
     "open wait",
     p["waits"] >= 1,
     15000 <= p["wait_us"] < 2000000,
-    p["overshoot_us"],
-    p["overshoot_max"],
+    0 < p["wait_max"] <= p["wait_us"],
 )
 
 # Names beyond the table size are summed under "(other)".

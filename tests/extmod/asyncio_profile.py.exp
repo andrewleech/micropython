@@ -4,7 +4,7 @@ busy total True True
 busy max True
 sleeper short True
 sweeps True True
-idle True True
+wait True True
 dispatch True True True
 sweep max True
 wall True True
@@ -18,10 +18,10 @@ sweep True
 dispatch True
 wall True
 tasks True
-idle True
+wait True
 other True
 reset [] [] {0} 0
 ring 4 True
-open wait True True 0 0
+open wait True True True
 ['(other)', 'gather', 'worker'] 2 6
 none []

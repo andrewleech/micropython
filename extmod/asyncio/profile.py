@@ -40,13 +40,13 @@ _THR_MAX = const((1 << 30) - 1)
 # Ring record kinds, in bits 24 and up of the third record field.
 _K_TASK = const(0)
 _K_SWEEP = const(1)  # select call with a zero timeout
-_K_WAIT = const(2)  # select call with a timeout, duration is the overshoot
+_K_WAIT = const(2)  # select call with a nonzero timeout
 
 # Poll statistics array layout.
-_P_N0 = const(0)  # sweeps with dt == 0: count, total lo, total hi, max
-_P_N1 = const(4)  # sweeps with dt > 0: count, elapsed lo, hi, overshoot lo, hi, max
-_P_ND = const(10)  # dispatch: count, total lo, hi, max, items handled
-_P_LEN = const(15)
+_P_N0 = const(0)  # zero-timeout calls: count, total lo, total hi, max
+_P_N1 = const(4)  # timed or open-ended calls: count, total lo, total hi, max
+_P_ND = const(8)  # dispatch: count, total lo, hi, max, items handled
+_P_LEN = const(13)
 
 _orig_run_until_complete = core.run_until_complete
 
@@ -154,22 +154,12 @@ def _acc(a, i, v):
     a[i] = v
 
 
-# Count a select call that waited d us, for a requested dt ms (dt < 0 if there
-# is no timer, then the wait is open ended).  Returns the overshoot: the wait
-# includes the requested sleep, the part beyond it is the wake-up latency and
-# overhead.
-def _count_wait(ps, d, dt):
-    ov = 0
-    if dt > 0:
-        ov = d - dt * 1000
-        if ov < 0:
-            ov = 0
+# Count a select call with a nonzero timeout, including open-ended waits.
+def _count_wait(ps, d):
     ps[_P_N1] += 1
     _acc(ps, _P_N1 + 1, d)
-    _acc(ps, _P_N1 + 3, ov)
-    if ov > ps[_P_N1 + 5]:
-        ps[_P_N1 + 5] = ov
-    return ov
+    if d > ps[_P_N1 + 3]:
+        ps[_P_N1 + 3] = d
 
 
 # Count the handling of n ready streams that took dd us.
@@ -238,7 +228,7 @@ def _loop(main_task):
             t1 = us()
             d = (t1 - t0) & _MASK
             if dt:
-                d = _count_wait(ps, d, dt)
+                _count_wait(ps, d)
             else:
                 ps[_P_N0] += 1
                 x = ps[_P_N0 + 1] + d
@@ -249,6 +239,7 @@ def _loop(main_task):
                 if d > ps[_P_N0 + 3]:
                     ps[_P_N0 + 3] = d
             n = 0
+            t2 = us()
             for st, ev in it:
                 n += 1
                 sm = io.map[id(st)]
@@ -268,10 +259,10 @@ def _loop(main_task):
                     io.poller.modify(st, pollin)
             dd = 0
             if n:
-                t2 = us()
-                dd = (t2 - t1) & _MASK
+                t3 = us()
+                dd = (t3 - t2) & _MASK
                 _count_dispatch(ps, n, dd)
-                t1 = t2
+                t1 = t3
             if d + dd >= cfg[0]:
                 # The kind, the number of streams handled and the number of streams
                 # still registered (after the dispatch, which may have removed some).
@@ -425,12 +416,11 @@ def poll_stats():
     """The poll sweep counters, in microseconds, as a dict.
 
     sweeps, sweep_us, sweep_max: select calls with a zero timeout.
-    waits, wait_us, overshoot_us, overshoot_max: select calls with a timeout,
-        wait_us is their whole duration, overshoot_us the part beyond the
-        requested time.  A wait with no timer to wake for (only streams to
-        wait for) counts in waits and wait_us, and has no overshoot.
-    dispatches, dispatch_us, dispatch_max, ready: handling of ready streams
-        (after the select call), count, time and number of streams handled.
+    waits, wait_us, wait_max: elapsed time in select calls with a positive
+        or open-ended timeout.  This is not necessarily idle time: polling
+        and stream callbacks may run during the call.
+    dispatches, dispatch_us, dispatch_max, ready: iteration and handling of
+        ready streams after select, count, time and number of streams handled.
     """
     p = _pst
     return {
@@ -439,8 +429,7 @@ def poll_stats():
         "sweep_max": p[_P_N0 + 3],
         "waits": p[_P_N1],
         "wait_us": _total(p, _P_N1 + 1),
-        "overshoot_us": _total(p, _P_N1 + 3),
-        "overshoot_max": p[_P_N1 + 5],
+        "wait_max": p[_P_N1 + 3],
         "dispatches": p[_P_ND],
         "dispatch_us": _total(p, _P_ND + 1),
         "dispatch_max": p[_P_ND + 3],
@@ -462,9 +451,9 @@ def records():
     The time is kept modulo 2**30 us (about 17.9 minutes).
 
     For a task step, kind is "task", what the function name and extra 0.
-    For a poll sweep, kind is "sweep" (zero timeout, duration is the select
-    call) or "wait" (duration is the overshoot beyond the timeout), what is
-    the number of registered streams and extra the dispatch time in us.
+    For a poll sweep, kind is "sweep" (zero timeout) or "wait" (positive or
+    open-ended timeout), duration is the elapsed select call, what is the
+    number of registered streams and extra the dispatch time in us.
     """
     n = min(_cfg[2], len(_ring) // 4)
     h = _cfg[1] - 4 * n
@@ -521,17 +510,21 @@ def report(file=None, ring=False):
     print(file=f)
     print("%-*s %8s %11s %9s %9s" % (w, "poll", "count", "total ms", "max us", "mean us"), file=f)
     _row(f, "sweep (timeout 0)", p["sweeps"], p["sweep_us"], p["sweep_max"], w)
-    _row(f, "wait overshoot", p["waits"], p["overshoot_us"], p["overshoot_max"], w)
+    _row(f, "wait (elapsed)", p["waits"], p["wait_us"], p["wait_max"], w)
     _row(f, "dispatch", p["dispatches"], p["dispatch_us"], p["dispatch_max"], w)
     wall = wall_ms() * 1000
-    poll = p["sweep_us"] + p["overshoot_us"] + p["dispatch_us"]
-    idle = p["wait_us"] - p["overshoot_us"]
-    other = max(0, wall - t_tot - poll - idle)
+    other = max(0, wall - t_tot - p["sweep_us"] - p["wait_us"] - p["dispatch_us"])
     print(file=f)
     print("wall %s ms" % _ms(wall), file=f)
-    for name, v in (("tasks", t_tot), ("poll", poll), ("idle", idle), ("other", other)):
+    for name, v in (
+        ("tasks", t_tot),
+        ("sweep", p["sweep_us"]),
+        ("wait", p["wait_us"]),
+        ("dispatch", p["dispatch_us"]),
+        ("other", other),
+    ):
         pc = v * 1000 // wall if wall else 0
-        print("%-6s %11s ms %3d.%d %%" % (name, _ms(v), pc // 10, pc % 10), file=f)
+        print("%-8s %11s ms %3d.%d %%" % (name, _ms(v), pc // 10, pc % 10), file=f)
     n = min(_cfg[2], len(_ring) // 4)
     print("threshold %d us, %d records (ring of %d)" % (_cfg[0], n, len(_ring) // 4), file=f)
     if ring:
