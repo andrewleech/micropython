@@ -372,6 +372,11 @@ has the same methods as software SPI above::
 If the I2C ID is omitted, I2C(0) is selected. Then, the keyword
 option for freq must be used to change the freq from the default value.
 
+Non-blocking hardware I2C is available when the port is built with
+``MICROPY_PY_MACHINE_I2C_NONBLOCKING=1``.  A transfer longer than 65535 bytes,
+or a memory read with a 10-bit address, raises ``OSError(EINVAL)``.
+See :ref:`machine.I2C <machine.I2C>`.
+
 I2S bus
 -------
 

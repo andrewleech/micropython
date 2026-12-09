@@ -2153,6 +2153,20 @@ typedef time_t mp_timestamp_t;
 #define MICROPY_PY_MACHINE_I2C_TRANSFER_WRITE1 (0)
 #endif
 
+// Whether I2C ports can provide non-blocking transfers.
+// The port must also define MICROPY_HW_MAX_I2C, the number of peripherals.
+#ifndef MICROPY_PY_MACHINE_I2C_NONBLOCKING
+#define MICROPY_PY_MACHINE_I2C_NONBLOCKING (0)
+#endif
+
+#if MICROPY_PY_MACHINE_I2C_NONBLOCKING && !defined(MICROPY_HW_MAX_I2C)
+#error "MICROPY_HW_MAX_I2C must be defined for non-blocking I2C"
+#endif
+
+#if MICROPY_PY_MACHINE_I2C_NONBLOCKING && (!MICROPY_ENABLE_GC || !MICROPY_ENABLE_SCHEDULER)
+#error "Non-blocking I2C requires GC and the scheduler"
+#endif
+
 // Whether to provide the "machine.SoftI2C" class
 #ifndef MICROPY_PY_MACHINE_SOFTI2C
 #define MICROPY_PY_MACHINE_SOFTI2C (0)
