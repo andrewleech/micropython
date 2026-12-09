@@ -20,13 +20,14 @@ from micropython import const
 
 _MP_STREAM_POLL = const(3)
 _MP_STREAM_GET_FILENO = const(10)
+_MP_STREAM_SET_EVENT_SOURCE = const(13)
 
 _MP_STREAM_POLL_RD = const(0x0001)
 
 
 class CustomPollable(io.IOBase):
     def ioctl(self, cmd, arg):
-        if cmd == _MP_STREAM_GET_FILENO:
+        if cmd in (_MP_STREAM_GET_FILENO, _MP_STREAM_SET_EVENT_SOURCE):
             return -1
         print("CustomPollable.ioctl", cmd, arg)
         if cmd == _MP_STREAM_POLL:
