@@ -1,0 +1,10 @@
+import leaves the loop True
+handler: KeyError Task exception wasn't retrieved
+[('done', 'a'), ('result', 'a'), ('done', 'b'), ('result', 'b'), ('exc', ('c',)), ('done', 'g2'), ('done', 'g1'), ['g1', 'g2'], ('done', 'h2'), ['ValueError', 'str'], ('cancelled', 'slow'), 'timeout', ('cancelled', 'victim'), ('event', 0), ('event', 1), b'x', True, 'end', ('done', 'loop'), 'loop', ('done', 'forever'), True]
+enabled swaps the loop True
+handler: KeyError Task exception wasn't retrieved
+profiled run is the same True
+profiled True
+disabled restores the loop True
+handler: KeyError Task exception wasn't retrieved
+run after disable is the same True

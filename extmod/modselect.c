@@ -32,6 +32,81 @@
 #include "py/stream.h"
 #include "py/mperrno.h"
 #include "py/mphal.h"
+#include "py/smallint.h"
+
+#ifndef MICROPY_PY_SELECT_PROFILE
+#define MICROPY_PY_SELECT_PROFILE (0)
+#endif
+
+#if MICROPY_PY_SELECT_PROFILE
+typedef struct {
+    bool enabled;
+    bool pending_active;
+    // Counters saturate at the largest representable integer on NONE and
+    // LONGLONG builds; MPZ builds wrap modulo 2^64. Tick intervals are
+    // modulo 2^32 microseconds.
+    uint64_t sweep_count, sweep_us;
+    uint64_t wait_count, wait_us;
+    uint64_t pending_count, pending_us;
+    uint64_t loop_count, loop_us;
+} poll_profile_t;
+
+static inline void poll_profile_add(uint64_t *counter, uint32_t value) {
+    #if MICROPY_LONGINT_IMPL == MICROPY_LONGINT_IMPL_NONE || MICROPY_LONGINT_IMPL == MICROPY_LONGINT_IMPL_LONGLONG
+    #if MICROPY_LONGINT_IMPL == MICROPY_LONGINT_IMPL_NONE
+    const uint64_t limit = MP_SMALL_INT_MAX;
+    #else
+    const uint64_t limit = UINT64_MAX >> 1;
+    #endif
+    if (value > limit - *counter) {
+        *counter = limit;
+    } else {
+        *counter += value;
+    }
+    #else
+    *counter += value;
+    #endif
+}
+
+#define POLL_PROFILE_MEASURE(profile, name, statement) do { \
+        if (profile != NULL) { \
+            uint32_t profile_start = mp_hal_ticks_us(); \
+            nlr_buf_t profile_nlr; \
+            poll_profile_add(&(profile)->name##_count, 1); \
+            if (nlr_push(&profile_nlr) == 0) { \
+                statement; \
+                nlr_pop(); \
+                poll_profile_add(&(profile)->name##_us, (uint32_t)(mp_hal_ticks_us() - profile_start)); \
+            } else { \
+                poll_profile_add(&(profile)->name##_us, (uint32_t)(mp_hal_ticks_us() - profile_start)); \
+                nlr_jump(profile_nlr.ret_val); \
+            } \
+        } else { \
+            statement; \
+        } \
+} while (0)
+
+// Nested pending dispatch is already included in its outer dispatch.
+#define POLL_PROFILE_PENDING(profile, statement) do { \
+        if (profile != NULL && !(profile)->pending_active) { \
+            nlr_buf_t pending_nlr; \
+            (profile)->pending_active = true; \
+            if (nlr_push(&pending_nlr) == 0) { \
+                POLL_PROFILE_MEASURE(profile, pending, statement); \
+                nlr_pop(); \
+                (profile)->pending_active = false; \
+            } else { \
+                (profile)->pending_active = false; \
+                nlr_jump(pending_nlr.ret_val); \
+            } \
+        } else { \
+            statement; \
+        } \
+} while (0)
+#else
+#define POLL_PROFILE_MEASURE(profile, name, statement) do { statement; } while (0)
+#define POLL_PROFILE_PENDING(profile, statement) do { statement; } while (0)
+#endif
 
 #if MICROPY_PY_SELECT
 
@@ -97,6 +172,9 @@ typedef struct _poll_obj_t {
 typedef struct _poll_set_t {
     // Map containing a dict with key=object to poll, value=its corresponding poll_obj_t.
     mp_map_t map;
+    #if MICROPY_PY_SELECT_PROFILE
+    poll_profile_t *profile;
+    #endif
 
     #if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
     // Array of pollfd entries for objects that have a file descriptor.
@@ -121,6 +199,9 @@ typedef struct _poll_set_t {
 
 static void poll_set_init(poll_set_t *poll_set, size_t n) {
     mp_map_init(&poll_set->map, n);
+    #if MICROPY_PY_SELECT_PROFILE
+    poll_set->profile = NULL;
+    #endif
     #if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
     #if MICROPY_PY_SELECT_EVENT_SOURCE
     // Reserve the first pollfd for the wake event.
@@ -777,11 +858,15 @@ static mp_uint_t poll_set_resolve_readiness(poll_set_t *poll_set) {
 }
 #endif // MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
 
-static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size_t *rwx_num, mp_uint_t timeout) {
+static mp_uint_t poll_set_poll_until_ready_or_timeout_inner(poll_set_t *poll_set, size_t *rwx_num, mp_uint_t timeout
+    #if MICROPY_PY_SELECT_PROFILE
+    , poll_profile_t *profile
+    #endif
+    ) {
     mp_uint_t start_ticks = mp_hal_ticks_ms();
     bool has_timeout = timeout != (mp_uint_t)-1;
 
-    mp_handle_pending(true);
+    POLL_PROFILE_PENDING(profile, mp_handle_pending(true));
 
     #if MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
 
@@ -807,6 +892,11 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
     #endif
 
     for (;;) {
+        #if MICROPY_PY_SELECT_PROFILE
+        if (profile != NULL) {
+            poll_profile_add(&profile->loop_count, 1);
+        }
+        #endif
         #if MICROPY_PY_SELECT_EVENT_SOURCE
         // Whether the pre-block ask below found an entry already ready. Never returned on
         // directly: doing so would report only the entries this ask resolves (composed and
@@ -826,7 +916,7 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
             if (first_pass) {
                 poll_set_reset_revents(poll_set);
             }
-            pre_block_ready = poll_set_resolve_pre_block(poll_set, first_pass, signalled) > 0;
+            POLL_PROFILE_MEASURE(profile, sweep, pre_block_ready = poll_set_resolve_pre_block(poll_set, first_pass, signalled) > 0);
         }
         // The pre-block ask may change a composed stream's requested fd direction.
         poll_set_refresh_fd_events(poll_set);
@@ -914,9 +1004,22 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
         }
 
         // Call system poll for those objects that have a file descriptor.
+        #if MICROPY_PY_SELECT_PROFILE
+        uint32_t wait_start = profile != NULL ? mp_hal_ticks_us() : 0;
+        #endif
         int n = poll(poll_set->pollfds, poll_set->max_used, t);
+        #if MICROPY_PY_SELECT_PROFILE
+        int poll_errno = errno;
+        #endif
 
         MP_THREAD_GIL_ENTER();
+        #if MICROPY_PY_SELECT_PROFILE
+        if (profile != NULL) {
+            poll_profile_add(&profile->wait_count, 1);
+            poll_profile_add(&profile->wait_us, (uint32_t)(mp_hal_ticks_us() - wait_start));
+        }
+        errno = poll_errno;
+        #endif
 
         // The call to poll() may have been interrupted, but per PEP 475 we must retry if the
         // signal is EINTR (this implements a special case of calling MP_HAL_RETRY_SYSCALL()).
@@ -944,7 +1047,8 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
         // first iteration, the pre-block ask above already asked every composed entry once;
         // this call still asks any entry whose own fd just fired (poll_obj_should_be_asked()),
         // composed or not, and always asks any entry with no fd at all.
-        mp_uint_t n_ready = poll_set_resolve_readiness(poll_set);
+        mp_uint_t n_ready;
+        POLL_PROFILE_MEASURE(profile, sweep, n_ready = poll_set_resolve_readiness(poll_set));
 
         // Return if an object is ready, or if the timeout expired.
         if (n_ready > 0 || (has_timeout && mp_hal_ticks_ms() - start_ticks >= timeout)) {
@@ -957,7 +1061,7 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
         //
         // This would be mp_event_wait_ms() but the call to poll() above already includes a
         // delay.
-        mp_event_handle_nowait();
+        POLL_PROFILE_PENDING(profile, mp_event_handle_nowait());
         #if MICROPY_PY_SELECT_EVENT_SOURCE
         first_pass = false;
         #endif
@@ -983,14 +1087,20 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
     #endif
     #endif
     for (;;) {
+        #if MICROPY_PY_SELECT_PROFILE
+        if (profile != NULL) {
+            poll_profile_add(&profile->loop_count, 1);
+        }
+        #endif
+        mp_uint_t n_ready;
         #if MICROPY_PY_SELECT_EVENT_SOURCE
         uint32_t seen = MICROPY_EVENT_SIGNAL_COUNT_GET();
         bool signalled = first_pass || seen != poll_set->signal_seen;
         poll_set->signal_seen = seen;
-        mp_uint_t n_ready = poll_set_poll_once(poll_set, rwx_num, signalled);
+        POLL_PROFILE_MEASURE(profile, sweep, n_ready = poll_set_poll_once(poll_set, rwx_num, signalled));
         first_pass = false;
         #else
-        mp_uint_t n_ready = poll_set_poll_once(poll_set, rwx_num);
+        POLL_PROFILE_MEASURE(profile, sweep, n_ready = poll_set_poll_once(poll_set, rwx_num));
         #endif
         uint32_t elapsed = mp_hal_ticks_ms() - start_ticks;
         if (n_ready > 0 || (has_timeout && elapsed >= timeout)) {
@@ -1004,15 +1114,17 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
                 has_signal |= (poll_obj->event_flags & MP_STREAM_EVENT_SOURCE_SIGNAL) != 0;
             }
         }
+        // Generic event waits can include pending callbacks; their time is
+        // reported as mixed wait time, not separately as pending dispatch.
         if (!has_signal) {
             if (has_timeout) {
-                mp_event_wait_ms(timeout - elapsed);
+                POLL_PROFILE_MEASURE(profile, wait, mp_event_wait_ms(timeout - elapsed));
             } else {
-                mp_event_wait_indefinite();
+                POLL_PROFILE_MEASURE(profile, wait, mp_event_wait_indefinite());
             }
             continue;
         }
-        mp_event_handle_nowait();
+        POLL_PROFILE_PENDING(profile, mp_event_handle_nowait());
         if (MICROPY_EVENT_SIGNAL_COUNT_GET() != poll_set->signal_seen) {
             continue;
         }
@@ -1035,23 +1147,44 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
         if (wake_reliable && all_signalled) {
             mp_uint_t remaining = has_timeout ? timeout - elapsed : 0;
             mp_int_t wait_ms = has_timeout ? (mp_int_t)MIN(remaining, (mp_uint_t)MP_INT_MAX) : -1;
-            MICROPY_PY_SELECT_EVENT_SOURCE_WAIT(wait_ms);
+            POLL_PROFILE_MEASURE(profile, wait, MICROPY_PY_SELECT_EVENT_SOURCE_WAIT(wait_ms));
         } else
         #else
         (void)all_signalled;
         #endif
         {
-            mp_event_wait_ms(1);
+            POLL_PROFILE_MEASURE(profile, wait, mp_event_wait_ms(1));
         }
         #else
         if (has_timeout) {
-            mp_event_wait_ms(timeout - elapsed);
+            POLL_PROFILE_MEASURE(profile, wait, mp_event_wait_ms(timeout - elapsed));
         } else {
-            mp_event_wait_indefinite();
+            POLL_PROFILE_MEASURE(profile, wait, mp_event_wait_indefinite());
         }
         #endif
     }
 
+    #endif
+}
+
+static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size_t *rwx_num, mp_uint_t timeout) {
+    #if MICROPY_PY_SELECT_PROFILE
+    poll_profile_t *profile = poll_set->profile;
+    if (profile != NULL && profile->enabled) {
+        uint32_t start = mp_hal_ticks_us();
+        nlr_buf_t nlr;
+        if (nlr_push(&nlr) == 0) {
+            mp_uint_t result = poll_set_poll_until_ready_or_timeout_inner(poll_set, rwx_num, timeout, profile);
+            nlr_pop();
+            poll_profile_add(&profile->loop_us, (uint32_t)(mp_hal_ticks_us() - start));
+            return result;
+        }
+        poll_profile_add(&profile->loop_us, (uint32_t)(mp_hal_ticks_us() - start));
+        nlr_jump(nlr.ret_val);
+    }
+    return poll_set_poll_until_ready_or_timeout_inner(poll_set, rwx_num, timeout, NULL);
+    #else
+    return poll_set_poll_until_ready_or_timeout_inner(poll_set, rwx_num, timeout);
     #endif
 }
 
@@ -1124,6 +1257,9 @@ typedef struct _mp_obj_poll_t {
     short iter_cnt;
     short iter_idx;
     int flags;
+    #if MICROPY_PY_SELECT_PROFILE
+    poll_profile_t profile;
+    #endif
     // callee-owned tuple
     mp_obj_t ret_tuple;
 } mp_obj_poll_t;
@@ -1233,6 +1369,49 @@ static mp_obj_t poll_modify(mp_obj_t self_in, mp_obj_t obj_in, mp_obj_t eventmas
 }
 MP_DEFINE_CONST_FUN_OBJ_3(poll_modify_obj, poll_modify);
 
+#if MICROPY_PY_SELECT_PROFILE
+static mp_obj_t poll_profile(mp_obj_t self_in, mp_obj_t enable_in) {
+    mp_obj_poll_t *self = MP_OBJ_TO_PTR(self_in);
+    self->profile.enabled = mp_obj_is_true(enable_in);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(poll_profile_obj, poll_profile);
+
+static mp_obj_t poll_profile_stats(size_t n_args, const mp_obj_t *args, mp_map_t *kw_args) {
+    enum { ARG_reset };
+    static const mp_arg_t allowed_args[] = {
+        { MP_QSTR_reset, MP_ARG_BOOL, {.u_bool = false} },
+    };
+    mp_arg_val_t vals[MP_ARRAY_SIZE(allowed_args)];
+    mp_arg_parse_all(n_args - 1, args + 1, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, vals);
+    mp_obj_poll_t *self = MP_OBJ_TO_PTR(args[0]);
+    bool reset = vals[ARG_reset].u_bool;
+    poll_profile_t snapshot = self->profile;
+    mp_obj_t dict = mp_obj_new_dict(8);
+    #define PROFILE_STAT(name, key) \
+    mp_obj_dict_store(dict, MP_OBJ_NEW_QSTR(key), \
+        snapshot.name <= MP_SMALL_INT_POSITIVE_MASK \
+        ? MP_OBJ_NEW_SMALL_INT(snapshot.name) : mp_obj_new_int_from_ull(snapshot.name))
+    PROFILE_STAT(sweep_count, MP_QSTR_sweep_count);
+    PROFILE_STAT(sweep_us, MP_QSTR_sweep_us);
+    PROFILE_STAT(wait_count, MP_QSTR_wait_count);
+    PROFILE_STAT(wait_us, MP_QSTR_wait_us);
+    PROFILE_STAT(pending_count, MP_QSTR_pending_count);
+    PROFILE_STAT(pending_us, MP_QSTR_pending_us);
+    PROFILE_STAT(loop_count, MP_QSTR_loop_count);
+    PROFILE_STAT(loop_us, MP_QSTR_loop_us);
+#undef PROFILE_STAT
+    if (reset) {
+        self->profile.sweep_count = self->profile.sweep_us = 0;
+        self->profile.wait_count = self->profile.wait_us = 0;
+        self->profile.pending_count = self->profile.pending_us = 0;
+        self->profile.loop_count = self->profile.loop_us = 0;
+    }
+    return dict;
+}
+static MP_DEFINE_CONST_FUN_OBJ_KW(poll_profile_stats_obj, 1, poll_profile_stats);
+#endif
+
 static mp_uint_t poll_poll_internal(uint n_args, const mp_obj_t *args) {
     mp_obj_poll_t *self = MP_OBJ_TO_PTR(args[0]);
 
@@ -1330,6 +1509,10 @@ static const mp_rom_map_elem_t poll_locals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_modify), MP_ROM_PTR(&poll_modify_obj) },
     { MP_ROM_QSTR(MP_QSTR_poll), MP_ROM_PTR(&poll_poll_obj) },
     { MP_ROM_QSTR(MP_QSTR_ipoll), MP_ROM_PTR(&poll_ipoll_obj) },
+    #if MICROPY_PY_SELECT_PROFILE
+    { MP_ROM_QSTR(MP_QSTR_profile), MP_ROM_PTR(&poll_profile_obj) },
+    { MP_ROM_QSTR(MP_QSTR_profile_stats), MP_ROM_PTR(&poll_profile_stats_obj) },
+    #endif
 };
 static MP_DEFINE_CONST_DICT(poll_locals_dict, poll_locals_dict_table);
 
@@ -1345,6 +1528,10 @@ static MP_DEFINE_CONST_OBJ_TYPE(
 static mp_obj_t select_poll(void) {
     mp_obj_poll_t *poll = mp_obj_malloc(mp_obj_poll_t, &mp_type_poll);
     poll_set_init(&poll->poll_set, 0);
+    #if MICROPY_PY_SELECT_PROFILE
+    poll->profile = (poll_profile_t) {0};
+    poll->poll_set.profile = &poll->profile;
+    #endif
     poll->iter_cnt = 0;
     poll->ret_tuple = MP_OBJ_NULL;
     return MP_OBJ_FROM_PTR(poll);
