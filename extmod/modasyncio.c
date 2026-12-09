@@ -49,11 +49,23 @@ typedef struct _mp_obj_task_t {
     mp_obj_t data;
     mp_obj_t state;
     mp_obj_t ph_key;
+    #if MICROPY_PY_ASYNCIO_PRIORITY
+    uint8_t prio; // priority level, fixed at creation
+    #endif
 } mp_obj_task_t;
 
+#if MICROPY_PY_ASYNCIO_PRIORITY
+// Priority levels 0 (high), 1 (normal) and 2 (low), a smaller number is more urgent.
+#define TASK_PRIO_NORMAL (1)
+#define TASK_PRIO_LEVELS (3)
+#else
+#define TASK_PRIO_LEVELS (1)
+#endif
+
+// A queue has one heap per priority level if it is a PrioTaskQueue, else a single heap.
 typedef struct _mp_obj_task_queue_t {
     mp_obj_base_t base;
-    mp_obj_task_t *heap;
+    mp_obj_task_t *heap[TASK_PRIO_LEVELS];
     #if MICROPY_PY_ASYNCIO_TASK_QUEUE_PUSH_CALLBACK
     mp_obj_t push_callback;
     #endif
@@ -61,6 +73,9 @@ typedef struct _mp_obj_task_queue_t {
 
 static const mp_obj_type_t task_queue_type;
 static const mp_obj_type_t task_type;
+#if MICROPY_PY_ASYNCIO_PRIORITY
+static const mp_obj_type_t prio_task_queue_type;
+#endif
 
 static mp_obj_t task_queue_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args);
 
@@ -92,7 +107,9 @@ static mp_obj_t task_queue_make_new(const mp_obj_type_t *type, size_t n_args, si
     (void)args;
     mp_arg_check_num(n_args, n_kw, 0, MICROPY_PY_ASYNCIO_TASK_QUEUE_PUSH_CALLBACK ? 1 : 0, false);
     mp_obj_task_queue_t *self = mp_obj_malloc(mp_obj_task_queue_t, type);
-    self->heap = (mp_obj_task_t *)mp_pairheap_new(task_lt);
+    for (size_t i = 0; i < TASK_PRIO_LEVELS; ++i) {
+        self->heap[i] = (mp_obj_task_t *)mp_pairheap_new(task_lt);
+    }
     #if MICROPY_PY_ASYNCIO_TASK_QUEUE_PUSH_CALLBACK
     if (n_args == 1) {
         self->push_callback = args[0];
@@ -103,12 +120,51 @@ static mp_obj_t task_queue_make_new(const mp_obj_type_t *type, size_t n_args, si
     return MP_OBJ_FROM_PTR(self);
 }
 
+// The heap holding the task.  A PrioTaskQueue keeps a task in the heap of its own
+// level, any other queue has a single heap.
+static mp_obj_task_t **task_queue_heap(mp_obj_task_queue_t *self, mp_obj_task_t *task) {
+    #if MICROPY_PY_ASYNCIO_PRIORITY
+    if (self->base.type == &prio_task_queue_type) {
+        return &self->heap[task->prio];
+    }
+    #endif
+    (void)task;
+    return &self->heap[0];
+}
+
+// The heap holding the head of the queue.  The head of a PrioTaskQueue is the head of
+// the most urgent level whose head is due, else the head with the earliest deadline
+// (ties go to the more urgent level).  The returned heap is empty if the queue is.
+static mp_obj_task_t **task_queue_head(mp_obj_task_queue_t *self) {
+    #if MICROPY_PY_ASYNCIO_PRIORITY
+    if (self->base.type == &prio_task_queue_type) {
+        mp_obj_t now = ticks();
+        mp_obj_task_t **early = &self->heap[0];
+        mp_int_t early_dt = MICROPY_PY_TIME_TICKS_PERIOD;
+        for (size_t i = 0; i < TASK_PRIO_LEVELS; ++i) {
+            if (self->heap[i] != NULL) {
+                mp_int_t dt = ticks_diff(self->heap[i]->ph_key, now);
+                if (dt <= 0) {
+                    return &self->heap[i];
+                }
+                if (dt < early_dt) {
+                    early = &self->heap[i];
+                    early_dt = dt;
+                }
+            }
+        }
+        return early;
+    }
+    #endif
+    return &self->heap[0];
+}
+
 static mp_obj_t task_queue_peek(mp_obj_t self_in) {
-    mp_obj_task_queue_t *self = MP_OBJ_TO_PTR(self_in);
-    if (self->heap == NULL) {
+    mp_obj_task_t *head = *task_queue_head(MP_OBJ_TO_PTR(self_in));
+    if (head == NULL) {
         return mp_const_none;
     } else {
-        return MP_OBJ_FROM_PTR(self->heap);
+        return MP_OBJ_FROM_PTR(head);
     }
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(task_queue_peek_obj, task_queue_peek);
@@ -123,7 +179,8 @@ static mp_obj_t task_queue_push(size_t n_args, const mp_obj_t *args) {
         assert(mp_obj_is_small_int(args[2]));
         task->ph_key = args[2];
     }
-    self->heap = (mp_obj_task_t *)mp_pairheap_push(task_lt, TASK_PAIRHEAP(self->heap), TASK_PAIRHEAP(task));
+    mp_obj_task_t **heap = task_queue_heap(self, task);
+    *heap = (mp_obj_task_t *)mp_pairheap_push(task_lt, TASK_PAIRHEAP(*heap), TASK_PAIRHEAP(task));
     #if MICROPY_PY_ASYNCIO_TASK_QUEUE_PUSH_CALLBACK
     if (self->push_callback != MP_OBJ_NULL) {
         mp_call_function_1(self->push_callback, MP_OBJ_NEW_SMALL_INT(0));
@@ -134,12 +191,12 @@ static mp_obj_t task_queue_push(size_t n_args, const mp_obj_t *args) {
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(task_queue_push_obj, 2, 3, task_queue_push);
 
 static mp_obj_t task_queue_pop(mp_obj_t self_in) {
-    mp_obj_task_queue_t *self = MP_OBJ_TO_PTR(self_in);
-    mp_obj_task_t *head = (mp_obj_task_t *)mp_pairheap_peek(task_lt, &self->heap->pairheap);
+    mp_obj_task_t **heap = task_queue_head(MP_OBJ_TO_PTR(self_in));
+    mp_obj_task_t *head = *heap;
     if (head == NULL) {
         mp_raise_msg(&mp_type_IndexError, MP_ERROR_TEXT("empty heap"));
     }
-    self->heap = (mp_obj_task_t *)mp_pairheap_pop(task_lt, &self->heap->pairheap);
+    *heap = (mp_obj_task_t *)mp_pairheap_pop(task_lt, &head->pairheap);
     return MP_OBJ_FROM_PTR(head);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(task_queue_pop_obj, task_queue_pop);
@@ -147,7 +204,8 @@ static MP_DEFINE_CONST_FUN_OBJ_1(task_queue_pop_obj, task_queue_pop);
 static mp_obj_t task_queue_remove(mp_obj_t self_in, mp_obj_t task_in) {
     mp_obj_task_queue_t *self = MP_OBJ_TO_PTR(self_in);
     mp_obj_task_t *task = MP_OBJ_TO_PTR(task_in);
-    self->heap = (mp_obj_task_t *)mp_pairheap_delete(task_lt, &self->heap->pairheap, &task->pairheap);
+    mp_obj_task_t **heap = task_queue_heap(self, task);
+    *heap = (mp_obj_task_t *)mp_pairheap_delete(task_lt, &(*heap)->pairheap, &task->pairheap);
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(task_queue_remove_obj, task_queue_remove);
@@ -168,6 +226,17 @@ static MP_DEFINE_CONST_OBJ_TYPE(
     locals_dict, &task_queue_locals_dict
     );
 
+#if MICROPY_PY_ASYNCIO_PRIORITY
+// The event loop's _task_queue, with one heap per priority level.
+static MP_DEFINE_CONST_OBJ_TYPE(
+    prio_task_queue_type,
+    MP_QSTR_PrioTaskQueue,
+    MP_TYPE_FLAG_NONE,
+    make_new, task_queue_make_new,
+    locals_dict, &task_queue_locals_dict
+    );
+#endif
+
 /******************************************************************************/
 // Task class
 
@@ -175,7 +244,16 @@ static MP_DEFINE_CONST_OBJ_TYPE(
 mp_obj_t mp_asyncio_context = MP_OBJ_NULL;
 
 static mp_obj_t task_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args) {
-    mp_arg_check_num(n_args, n_kw, 1, 2, false);
+    mp_arg_check_num(n_args, n_kw, 1, MICROPY_PY_ASYNCIO_PRIORITY ? 3 : 2, false);
+    #if MICROPY_PY_ASYNCIO_PRIORITY
+    mp_uint_t prio = TASK_PRIO_NORMAL;
+    if (n_args == 3) {
+        prio = mp_obj_get_int(args[2]);
+        if (prio >= TASK_PRIO_LEVELS) {
+            mp_raise_ValueError(MP_ERROR_TEXT("priority"));
+        }
+    }
+    #endif
     mp_obj_task_t *self = m_new_obj(mp_obj_task_t);
     self->pairheap.base.type = type;
     mp_pairheap_init_node(task_lt, &self->pairheap);
@@ -183,7 +261,10 @@ static mp_obj_t task_make_new(const mp_obj_type_t *type, size_t n_args, size_t n
     self->data = mp_const_none;
     self->state = TASK_STATE_RUNNING_NOT_WAITED_ON;
     self->ph_key = MP_OBJ_NEW_SMALL_INT(0);
-    if (n_args == 2) {
+    #if MICROPY_PY_ASYNCIO_PRIORITY
+    self->prio = prio;
+    #endif
+    if (n_args == 2 || (MICROPY_PY_ASYNCIO_PRIORITY && n_args == 3)) {
         mp_asyncio_context = args[1];
     }
     return MP_OBJ_FROM_PTR(self);
@@ -258,6 +339,10 @@ static void task_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
             dest[1] = self_in;
         } else if (attr == MP_QSTR_ph_key) {
             dest[0] = self->ph_key;
+        #if MICROPY_PY_ASYNCIO_PRIORITY
+        } else if (attr == MP_QSTR_prio) {
+            dest[0] = MP_OBJ_NEW_SMALL_INT(self->prio);
+        #endif
         }
     } else if (dest[1] != MP_OBJ_NULL) {
         // Store
@@ -483,6 +568,9 @@ static MP_DEFINE_CONST_OBJ_TYPE(
 static const mp_rom_map_elem_t mp_module_asyncio_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__asyncio) },
     { MP_ROM_QSTR(MP_QSTR_TaskQueue), MP_ROM_PTR(&task_queue_type) },
+    #if MICROPY_PY_ASYNCIO_PRIORITY
+    { MP_ROM_QSTR(MP_QSTR_PrioTaskQueue), MP_ROM_PTR(&prio_task_queue_type) },
+    #endif
     { MP_ROM_QSTR(MP_QSTR_Task), MP_ROM_PTR(&task_type) },
     #if MICROPY_PY_ASYNCIO_THREADSAFEFLAG
     { MP_ROM_QSTR(MP_QSTR__ThreadSafeFlag), MP_ROM_PTR(&mp_type_threadsafeflag) },
