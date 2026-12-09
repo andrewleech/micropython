@@ -198,6 +198,38 @@ Example::
 This prints ``high 0``, ``high 1``, ``normal 0``, ``normal 1``, ``low 0`` and
 ``low 1``, each on its own line.
 
+Profiling
+---------
+
+The optional ``asyncio.profile`` module measures task steps and poll activity.
+It must be included in the firmware, for example by including the asyncio
+manifest with ``profile=True``.  Import it and enable profiling before
+starting the event loop::
+
+    import asyncio
+    import asyncio.profile as prof
+
+    prof.enable(threshold_us=1000)
+    asyncio.run(main())
+    prof.report()
+
+``enable(threshold_us=0, tasks=32, ring=64)`` reserves space for task
+statistics and recent records.  Steps and poll calls taking at least
+*threshold_us* are recorded in the ring; shorter ones still update the
+statistics.  Task statistics are grouped by coroutine function name, with
+names beyond the available slots grouped as ``(other)``.  ``stats()``,
+``poll_stats()`` and ``records()`` return the collected data, ``reset()``
+clears it, and ``disable()`` restores the normal loop for the next run.
+``report(ring=True)`` also prints the recent records.
+
+The optional ``MICROPY_PY_ASYNCIO_PROFILE`` build option provides a C task
+profiling helper used by ``asyncio.profile`` when available.  It is disabled
+by default.  Task-step times are elapsed times, not CPU times or signal
+latencies.  Profiling adds runtime and memory overhead and can affect the
+timings it measures.  The C helper's count and total for each task slot
+saturate at the largest small integer; tick timestamps and durations wrap
+with the port's tick period, so long-running measurements require care.
+
 class Event
 -----------
 

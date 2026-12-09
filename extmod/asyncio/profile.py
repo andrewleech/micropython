@@ -16,13 +16,12 @@
 # is off.  The swap takes effect for the next run_until_complete() call, so
 # enable() must come before asyncio.run() or run_forever().
 #
-# Recording does not allocate while the loop runs: all counters and the ring of
-# slow-step records live in preallocated arrays.  Task names are resolved the
-# first time a coroutine is seen (outside the timed span) and kept in a table.
+# The Python fallback stores counters and slow-step records in preallocated
+# arrays.  When available, _asyncio.Profile records task steps in C.  Task
+# names are resolved outside the timed span.
 #
-# All times are microseconds from time.ticks_us().  Totals are kept as a
-# low/high pair (carry at 2**28 us) so they never leave the small integer
-# range on 32 bit ports.
+# Times use time.ticks_us().  Python totals use low/high pairs (carry at
+# 2**28 us); native task counters saturate at the largest small integer.
 #
 # The wall time (and so the shares in report()) counts only the time spent
 # inside the profiled loop, measured with time.ticks_ms().
@@ -32,6 +31,11 @@ from array import array
 from micropython import const
 from time import ticks_us, ticks_ms, ticks_diff
 from . import core
+
+try:
+    from _asyncio import Profile as _Profile
+except ImportError:
+    _Profile = None
 
 _CARRY = const(1 << 28)
 _MASK = const((1 << 30) - 1)  # timestamps are kept modulo 2**30 us
@@ -65,6 +69,50 @@ _nused = 0
 _wall = 0  # ms spent inside the profiled loop, not counting the open segment
 _seg = None  # ticks_ms at the start of the open segment, None if no loop is running
 _base = 0  # ticks_us at the last reset, the origin for ring timestamps
+_native = None
+_native_parts = None
+_native_active = None
+_native_totals = None
+_native_records = None
+_poller = None
+_poll_native = None
+
+
+def _attach_poller(poller):
+    global _poller
+    if hasattr(poller, "profile"):
+        poller.profile_stats(True)
+        poller.profile(True)
+        _poller = poller
+
+
+def _detach_poller():
+    global _poller
+    if _poller is not None:
+        _poller.profile(False)
+        p = _poller.profile_stats(True)
+        for key in p:
+            _poll_native[key] = _poll_native.get(key, 0) + p[key]
+        _poller = None
+
+
+def _fold_native():
+    global _native_parts, _native_records
+    keep = []
+    for part in _native_parts:
+        if part is _native or part is _native_active:
+            keep.append(part)
+            continue
+        for k, (count, total, maximum) in enumerate(part.stats()):
+            row = _native_totals[k]
+            row[0] += count
+            row[1] += total
+            row[2] = max(row[2], maximum)
+        _native_records.extend(part.records())
+    _native_parts = keep
+    now = ticks_us() & _MASK
+    _native_records.sort(key=lambda r: (now - (r[0] + r[1])) & _MASK, reverse=True)
+    _native_records = _native_records[-(len(_ring) // 4) :]
 
 
 def enable(threshold_us=0, tasks=32, ring=64):
@@ -77,10 +125,15 @@ def enable(threshold_us=0, tasks=32, ring=64):
     unless a profiled loop is running, then it only changes the threshold.
     """
     global _cfg, _tn, _tsum, _tcar, _tmx, _pst, _ring, _names, _nmap, _cmap, _nused
+    global _native, _native_parts, _native_totals, _native_records, _poll_native
     if tasks < 2 or ring < 1:
         raise ValueError
     thr = min(threshold_us, _THR_MAX)
     if _cfg is not None and _seg is not None:
+        if _native is not None and thr != _cfg[0]:
+            _native = _Profile(len(_names), len(_ring) // 4, thr)
+            _native_parts.append(_native)
+            _fold_native()
         _cfg[0] = thr
     else:
         _cfg = array("I", (thr, 0, 0))
@@ -95,6 +148,11 @@ def enable(threshold_us=0, tasks=32, ring=64):
         _nmap = {}
         _cmap = {}
         _nused = 0
+        _native = _Profile(tasks, ring, thr) if _Profile else None
+        _native_parts = [_native] if _native is not None else []
+        _native_totals = [[0, 0, 0] for _ in range(tasks)]
+        _native_records = []
+        _poll_native = {}
         _wall_set(0)
     core.run_until_complete = _run_until_complete
 
@@ -112,11 +170,22 @@ def _wall_set(v):
 
 def reset():
     """Zero the counters and the ring."""
-    global _seg
+    global _seg, _native_parts, _native_records
     for a in (_cfg, _tn, _tsum, _tcar, _tmx, _pst, _ring):
         if a is not None:
             for i in range(1 if a is _cfg else 0, len(a)):
                 a[i] = 0
+    for part in _native_parts or ():
+        part.reset()
+    if _native_parts is not None:
+        _native_parts = [p for p in _native_parts if p is _native or p is _native_active]
+        for row in _native_totals:
+            row[0] = row[1] = row[2] = 0
+        _native_records = []
+    if _poll_native is not None:
+        _poll_native.clear()
+    if _poller is not None:
+        _poller.profile_stats(True)
     _wall_set(0)
     if _seg is not None:
         _seg = ticks_ms()
@@ -180,6 +249,7 @@ def _count_dispatch(ps, n, dd):
 # Time differences are (t1 - t0) & _MASK instead of ticks_diff(): every port's
 # tick period is a power of two of at least 2**30.
 def _loop(main_task):
+    global _native_active
     CancelledError = core.CancelledError
     excs_all = (CancelledError, Exception)  # To prevent heap allocation in loop
     excs_stop = (CancelledError, StopIteration)  # To prevent heap allocation in loop
@@ -291,43 +361,50 @@ def _loop(main_task):
             try:
                 k = _register(co)
             except MemoryError:
-                # Can't resolve the name (heap locked), count it as "(other)"
                 k = other
         try:
             # Continue running the coroutine, it's responsible for rescheduling itself
             exc = t.data
-            t0 = us()
-            try:
-                if not exc:
-                    co.send(None)
-                else:
-                    # If the task is finished and on the run queue and gets here, then it
-                    # had an exception and was not await'ed on.  Throwing into it now will
-                    # raise StopIteration and the code below will catch this and run the
-                    # call_exception_handler function.
+            if _native is not None:
+                if exc:
                     t.data = None
-                    co.throw(exc)
-            finally:
-                t1 = us()
-                d = (t1 - t0) & _MASK
-                tn[k] += 1
-                x = tsum[k] + d
-                if x >= _CARRY:
-                    tcar[k] += 1
-                    x -= _CARRY
-                tsum[k] = x
-                if d > tmx[k]:
-                    tmx[k] = d
-                if d >= cfg[0]:
-                    h = cfg[1]
-                    ring[h] = t1 & _MASK
-                    ring[h + 1] = d
-                    ring[h + 2] = k
-                    h += 4
-                    if h >= rlen:
-                        h = 0
-                    cfg[1] = h
-                    cfg[2] += 1
+                previous_active = _native_active
+                _native_active = _native
+                try:
+                    _native_active.step(co, exc if exc else None, k)
+                finally:
+                    _native_active = previous_active
+                    if len(_native_parts) > 1:
+                        _fold_native()
+            else:
+                t0 = us()
+                try:
+                    if not exc:
+                        co.send(None)
+                    else:
+                        t.data = None
+                        co.throw(exc)
+                finally:
+                    t1 = us()
+                    d = (t1 - t0) & _MASK
+                    tn[k] += 1
+                    x = tsum[k] + d
+                    if x >= _CARRY:
+                        tcar[k] += 1
+                        x -= _CARRY
+                    tsum[k] = x
+                    if d > tmx[k]:
+                        tmx[k] = d
+                    if d >= cfg[0]:
+                        h = cfg[1]
+                        ring[h] = t1 & _MASK
+                        ring[h + 1] = d
+                        ring[h + 2] = k
+                        h += 4
+                        if h >= rlen:
+                            h = 0
+                        cfg[1] = h
+                        cfg[2] += 1
         except excs_all as er:
             # The coroutine is finished
             cmap.pop(co, None)
@@ -386,9 +463,13 @@ def _run_until_complete(main_task=None, /):
     global _wall, _seg
     prev = _seg
     _seg = ticks_ms()
+    if prev is None:
+        _attach_poller(core._io_queue.poller)
     try:
         return _loop(main_task)
     finally:
+        if prev is None:
+            _detach_poller()
         if prev is None:
             _wall += ticks_diff(ticks_ms(), _seg)
         _seg = prev
@@ -404,10 +485,21 @@ def _total(a, i):
 def stats():
     """Per task name: a list of (name, count, total_us, max_us), largest total first."""
     rows = []
-    for k in range(len(_names)):
-        n = _tn[k]
-        if n:
-            rows.append((_names[k], n, _tsum[k] + _tcar[k] * _CARRY, _tmx[k]))
+    if _native is not None:
+        totals = [row[:] for row in _native_totals]
+        for part in _native_parts:
+            for k, (count, total, maximum) in enumerate(part.stats()):
+                totals[k][0] += count
+                totals[k][1] += total
+                totals[k][2] = max(totals[k][2], maximum)
+        for k, (count, total, maximum) in enumerate(totals):
+            if count:
+                rows.append((_names[k], count, total, maximum))
+    else:
+        for k in range(len(_names)):
+            n = _tn[k]
+            if n:
+                rows.append((_names[k], n, _tsum[k] + _tcar[k] * _CARRY, _tmx[k]))
     rows.sort(key=lambda r: -r[2])
     return rows
 
@@ -421,9 +513,12 @@ def poll_stats():
         and stream callbacks may run during the call.
     dispatches, dispatch_us, dispatch_max, ready: iteration and handling of
         ready streams after select, count, time and number of streams handled.
+    Native poll internals, when available, use a "native_" prefix. Their
+    inclusive nested elapsed-time buckets can overlap. Waits can include
+    callbacks and GIL reacquisition; they are neither CPU time nor wake latency.
     """
     p = _pst
-    return {
+    result = {
         "sweeps": p[_P_N0],
         "sweep_us": _total(p, _P_N0 + 1),
         "sweep_max": p[_P_N0 + 3],
@@ -435,6 +530,14 @@ def poll_stats():
         "dispatch_max": p[_P_ND + 3],
         "ready": p[_P_ND + 4],
     }
+    if _poll_native is not None:
+        for key, value in _poll_native.items():
+            result["native_" + key] = value
+    if _poller is not None:
+        for key, value in _poller.profile_stats().items():
+            key = "native_" + key
+            result[key] = result.get(key, 0) + value
+    return result
 
 
 def wall_ms():
@@ -465,11 +568,11 @@ def records():
         tag = _ring[h + 2]
         kind = tag >> 24
         if kind == _K_TASK:
-            out.append((ts // 1000, _ring[h + 1], "task", _names[tag], 0))
+            out.append((ts, _ring[h + 1], "task", _names[tag], 0))
         else:
             out.append(
                 (
-                    ts // 1000,
+                    ts,
                     _ring[h + 1],
                     "sweep" if kind == _K_SWEEP else "wait",
                     tag & 0xFFFF,
@@ -479,7 +582,17 @@ def records():
         h += 4
         if h >= len(_ring):
             h = 0
-    return out
+    if _native is not None:
+        native_records = _native_records[:]
+        for part in _native_parts:
+            native_records.extend(part.records())
+        for ts, duration, slot in native_records:
+            ts = (ts + duration - _base) & _MASK
+            out.append((ts, duration, "task", _names[slot], 0))
+        now = (ticks_us() - _base) & _MASK
+        out.sort(key=lambda r: (now - r[0]) & _MASK, reverse=True)
+        out = out[-(len(_ring) // 4) :]
+    return [(ts // 1000, duration, kind, what, extra) for ts, duration, kind, what, extra in out]
 
 
 def _ms(us):
@@ -512,6 +625,15 @@ def report(file=None, ring=False):
     _row(f, "sweep (timeout 0)", p["sweeps"], p["sweep_us"], p["sweep_max"], w)
     _row(f, "wait (elapsed)", p["waits"], p["wait_us"], p["wait_max"], w)
     _row(f, "dispatch", p["dispatches"], p["dispatch_us"], p["dispatch_max"], w)
+    if "native_loop_count" in p:
+        print("native poll internals (inclusive elapsed us; buckets may overlap):", file=f)
+        for name in ("loop", "sweep", "wait", "pending"):
+            print(
+                "  %s: %d calls, %d us"
+                % (name, p["native_" + name + "_count"], p["native_" + name + "_us"]),
+                file=f,
+            )
+        print("  waits may include callbacks and GIL; not CPU time or wake latency", file=f)
     wall = wall_ms() * 1000
     other = max(0, wall - t_tot - p["sweep_us"] - p["wait_us"] - p["dispatch_us"])
     print(file=f)
@@ -525,7 +647,7 @@ def report(file=None, ring=False):
     ):
         pc = v * 1000 // wall if wall else 0
         print("%-8s %11s ms %3d.%d %%" % (name, _ms(v), pc // 10, pc % 10), file=f)
-    n = min(_cfg[2], len(_ring) // 4)
+    n = len(records())
     print("threshold %d us, %d records (ring of %d)" % (_cfg[0], n, len(_ring) // 4), file=f)
     if ring:
         for r in records():
