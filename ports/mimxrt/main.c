@@ -225,6 +225,9 @@ int main(void) {
         #if MICROPY_PY_MACHINE_QECNT
         machine_encoder_deinit_all();
         #endif
+        #if MICROPY_HW_ENABLE_EVENT_SOURCE
+        mp_hal_event_reset();
+        #endif
         machine_set_soft_reset();
         gc_sweep_all();
         mp_deinit();

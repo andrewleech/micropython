@@ -73,6 +73,24 @@ uint32_t trng_random_u32(void);
 #define MICROPY_VFS_ROM                     (1)
 #endif
 
+// Set to 1 to enable event-source wake (select SOURCE_SIGNAL streams). mp_hal_signal_event()
+// then advances a raise sequence and raises SEV, and select can sleep until a source
+// raises. Needs generic select event-source support in extmod/modselect.c.
+#ifndef MICROPY_HW_ENABLE_EVENT_SOURCE
+#define MICROPY_HW_ENABLE_EVENT_SOURCE      (0)
+#endif
+#define MICROPY_PY_SELECT_EVENT_SOURCE      (MICROPY_HW_ENABLE_EVENT_SOURCE)
+
+#if MICROPY_HW_ENABLE_EVENT_SOURCE
+// Native ThreadSafeFlag operations, used from thread and interrupt context. Lock-free
+// (LDREX/STREX) on the Cortex-M7 and M4 cores of this port.
+#define MICROPY_THREADSAFEFLAG_ATOMICS_AVAILABLE (1)
+#define MICROPY_THREADSAFEFLAG_ATOMIC_LOAD(ptr) __atomic_load_n((ptr), __ATOMIC_SEQ_CST)
+#define MICROPY_THREADSAFEFLAG_ATOMIC_STORE(ptr, value) __atomic_store_n((ptr), (value), __ATOMIC_SEQ_CST)
+#define MICROPY_THREADSAFEFLAG_ATOMIC_CAS(ptr, expected, value) \
+    __atomic_compare_exchange_n((ptr), (expected), (value), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+#endif
+
 // Control over Python builtins
 #define MICROPY_PY_BUILTINS_HELP_TEXT       mimxrt_help_text
 #define MICROPY_PY_SYS_PLATFORM             "mimxrt"
