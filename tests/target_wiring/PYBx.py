@@ -4,12 +4,15 @@
 # - X1 to X2 (uart,pwm)
 # - X3 to X9 (i2c scl)
 # - X4 to X10 (i2c sda)
+# - X8 to X7 (spi mosi to miso)
 
 # UART("XA") is on X1/X2  (usually UART(4) on PA0/PA1).
 uart_loopback_args = ("XA",)
 uart_loopback_kwargs = {}
 
 spi_standalone_args_list = [(1,), (2,)]
+spi_loopback_args = (1,)
+spi_loopback_kwargs = {}
 
 # CAN args assume no connection for single device tests
 can_args = (1,)

@@ -29,6 +29,7 @@
 #include "py/runtime.h"
 
 int allocate_dma_channel(void);
+int dma_available_channels(void);
 void free_dma_channel(int n);
 void dma_init(void);
 

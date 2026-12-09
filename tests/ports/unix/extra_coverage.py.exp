@@ -91,9 +91,10 @@ example_package                 ffi             framebuf
 gc              hashlib         heapq           io
 json            machine         marshal         math
 os              platform        random          re
-select          socket          string          struct
-sys             termios         time            tls
-uctypes         vfs             weakref         websocket
+select          socket          spi_loop        string
+struct          sys             termios         time
+tls             uctypes         vfs             weakref
+websocket
 me
 
 micropython     machine         marshal         math

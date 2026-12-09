@@ -1,0 +1,3 @@
+setblocking(False) unsupported
+blocking transfers unchanged
+stream operations unsupported
