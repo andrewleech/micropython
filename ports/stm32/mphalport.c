@@ -227,3 +227,64 @@ void mp_hal_get_random(size_t n, uint8_t *buf) {
 #endif
 
 MP_REGISTER_ROOT_POINTER(struct _machine_uart_obj_t *pyb_stdio_uart);
+
+#if MICROPY_HW_ENABLE_EVENT_SOURCE
+volatile uint32_t mp_hal_event_seq;
+
+#define EVENT_WAITERS_MAX (4)
+
+// Stack addresses identify nested poll calls, including calls that have returned.
+typedef struct {
+    uintptr_t waiter;
+    uint32_t seen;
+} event_waiter_t;
+static event_waiter_t event_waiters[EVENT_WAITERS_MAX];
+static size_t event_waiters_len;
+
+bool mp_hal_event_prepare(uintptr_t waiter) {
+    #if MICROPY_PY_THREAD
+    return false;
+    #endif
+    if (__get_IPSR() != 0) {
+        return false;
+    }
+    size_t n = event_waiters_len;
+    while (n > 0 && event_waiters[n - 1].waiter <= waiter) {
+        --n;
+    }
+    event_waiters_len = n;
+    if (n == EVENT_WAITERS_MAX) {
+        return false;
+    }
+    event_waiters[n].waiter = waiter;
+    event_waiters[n].seen = __atomic_load_n(&mp_hal_event_seq, __ATOMIC_ACQUIRE);
+    event_waiters_len = n + 1;
+    return true;
+}
+
+void mp_hal_event_wait(uintptr_t waiter, int timeout_ms) {
+    if (timeout_ms == 0) {
+        return;
+    }
+    size_t n = event_waiters_len;
+    while (n > 0 && event_waiters[n - 1].waiter < waiter) {
+        --n;
+    }
+    event_waiters_len = n;
+    if (n == 0 || event_waiters[n - 1].waiter != waiter) {
+        MICROPY_INTERNAL_WFE(timeout_ms);
+        return;
+    }
+    event_waiter_t *w = &event_waiters[n - 1];
+    uint32_t seq = __atomic_load_n(&mp_hal_event_seq, __ATOMIC_ACQUIRE);
+    if (seq == w->seen) {
+        MICROPY_INTERNAL_WFE(timeout_ms);
+        seq = __atomic_load_n(&mp_hal_event_seq, __ATOMIC_ACQUIRE);
+    }
+    w->seen = seq;
+}
+
+void mp_hal_event_reset(void) {
+    event_waiters_len = 0;
+}
+#endif

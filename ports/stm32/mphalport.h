@@ -67,6 +67,58 @@ void mp_hal_set_interrupt_char(int c); // -1 to disable
 #define MICROPY_PY_LWIP_REENTER MICROPY_PY_PENDSV_REENTER
 #define MICROPY_PY_LWIP_EXIT    MICROPY_PY_PENDSV_EXIT
 
+#if MICROPY_HW_ENABLE_EVENT_SOURCE
+// Each waiter observes its own snapshot of this sequence. SEV prevents a
+// signal between the check and WFE from being lost.
+#define MICROPY_HAL_SLEEP_WAIT() __WFE()
+
+extern volatile uint32_t mp_hal_event_seq;
+
+static inline void mp_hal_event_raise(void) {
+    #if __CORTEX_M >= 3
+    __atomic_fetch_add(&mp_hal_event_seq, 1, __ATOMIC_RELEASE);
+    #else
+    mp_uint_t atomic_state = disable_irq();
+    mp_hal_event_seq++;
+    __DMB();
+    enable_irq(atomic_state);
+    #endif
+    __SEV();
+}
+#define mp_hal_signal_event() mp_hal_event_raise()
+
+// Both hooks must expand in the same function to identify the poll by its stack pointer.
+static inline __attribute__((always_inline)) uintptr_t mp_hal_event_waiter_id(void) {
+    uintptr_t sp;
+    __asm volatile ("mov %0, sp" : "=r" (sp));
+    return sp;
+}
+bool mp_hal_event_prepare(uintptr_t waiter);
+void mp_hal_event_wait(uintptr_t waiter, int timeout_ms);
+void mp_hal_event_reset(void);
+#define MICROPY_PY_SELECT_EVENT_SOURCE_PREPARE() mp_hal_event_prepare(mp_hal_event_waiter_id())
+#define MICROPY_PY_SELECT_EVENT_SOURCE_WAIT(timeout_ms) \
+    mp_hal_event_wait(mp_hal_event_waiter_id(), (timeout_ms))
+
+#if __CORTEX_M >= 3
+// Lock-free LDREX/STREX loop; release on the increment, acquire on the read.
+#define MICROPY_EVENT_SIGNAL_COUNT_INC() \
+    ((void)__atomic_fetch_add(&mp_event_signal_count, 1, __ATOMIC_RELEASE))
+#else
+// Cortex-M0/M0+ have no exclusive access instructions; mask interrupts instead.
+#define MICROPY_EVENT_SIGNAL_COUNT_INC() \
+    do { \
+        mp_uint_t atomic_state_ = disable_irq(); \
+        mp_event_signal_count = mp_event_signal_count + 1; \
+        __DMB(); \
+        enable_irq(atomic_state_); \
+    } while (0)
+#endif
+#define MICROPY_EVENT_SIGNAL_COUNT_GET() __atomic_load_n(&mp_event_signal_count, __ATOMIC_ACQUIRE)
+#else
+#define MICROPY_HAL_SLEEP_WAIT() __WFI()
+#endif
+
 // Port level Wait-for-Event macro.
 // Do not use this macro directly, include py/runtime.h and
 // call mp_event_wait_indefinite() or mp_event_wait_ms(timeout).
@@ -78,12 +130,12 @@ void mp_hal_set_interrupt_char(int c); // -1 to disable
             pyb_thread_yield(); \
             MP_THREAD_GIL_ENTER(); \
         } else { \
-            __WFI(); \
+            MICROPY_HAL_SLEEP_WAIT(); \
         } \
     } while (0)
 #define MICROPY_THREAD_YIELD() pyb_thread_yield()
 #else
-#define MICROPY_INTERNAL_WFE(TIMEOUT_MS) __WFI()
+#define MICROPY_INTERNAL_WFE(TIMEOUT_MS) MICROPY_HAL_SLEEP_WAIT()
 #define MICROPY_THREAD_YIELD()
 #endif
 
