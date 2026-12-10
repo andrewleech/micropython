@@ -81,6 +81,13 @@ uint32_t trng_random_u32(void);
 #endif
 #define MICROPY_PY_SELECT_EVENT_SOURCE      (MICROPY_HW_ENABLE_EVENT_SOURCE)
 
+#ifndef MICROPY_PY_MACHINE_PIN_EVENT
+#define MICROPY_PY_MACHINE_PIN_EVENT        (0)
+#endif
+#if MICROPY_PY_MACHINE_PIN_EVENT && !MICROPY_PY_SELECT_EVENT_SOURCE
+#error "PinEvent requires event-source support"
+#endif
+
 #if MICROPY_HW_ENABLE_EVENT_SOURCE
 // Native ThreadSafeFlag operations, used from thread and interrupt context. Lock-free
 // (LDREX/STREX) on the Cortex-M7 and M4 cores of this port.
