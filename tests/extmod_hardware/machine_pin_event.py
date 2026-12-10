@@ -32,13 +32,14 @@ def busy(fn):
 
 
 # Existing IRQ ownership is preserved in both directions.
-pin.irq(lambda p: None, trigger=Pin.IRQ_RISING)
+old_irq = pin.irq(lambda p: None, trigger=Pin.IRQ_RISING)
 assert busy(lambda: PinEvent(pin))
 pin.irq(handler=None)
 event = PinEvent(pin, Pin.IRQ_RISING | Pin.IRQ_FALLING)
 assert busy(lambda: PinEvent(pin))
 assert busy(lambda: pin.irq(lambda p: None))
 assert busy(lambda: pin.irq(handler=None))
+assert busy(lambda: old_irq.trigger(Pin.IRQ_FALLING))
 
 poll = select.poll()
 poll.register(event, select.POLLIN)

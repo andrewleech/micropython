@@ -600,6 +600,11 @@ static mp_obj_t machine_pin_event_make_new(const mp_obj_type_t *type, size_t n_a
     self->closed = 0;
 
     mp_uint_t atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    uint32_t group_mask = pin->pin < 16 ? 0xffffU : 0xffff0000U;
+    if (!(NVIC->ISER[(uint32_t)irq_num >> 5] & (1U << (irq_num & 31)))
+        && !(pin->gpio->IMR & group_mask)) {
+        NVIC_SetPriority(IRQn_NONNEG(irq_num), IRQ_PRI_EXTINT);
+    }
     MP_STATE_PORT(machine_pin_irq_objects[index]) = &self->irq;
     GPIO_PortDisableInterrupts(pin->gpio, 1U << pin->pin);
     GPIO_PinSetInterruptConfig(pin->gpio, pin->pin, IRQ_mapping[trigger]);
@@ -801,6 +806,11 @@ static mp_uint_t machine_pin_irq_trigger(mp_obj_t self_in, mp_uint_t new_trigger
     machine_pin_obj_t *self = MP_OBJ_TO_PTR(self_in);
     uint32_t gpio_nr = GPIO_get_instance(self->gpio);
     machine_pin_irq_obj_t *irq = MP_STATE_PORT(machine_pin_irq_objects[GET_PIN_IRQ_INDEX(gpio_nr, self->pin)]);
+    #if MICROPY_PY_MACHINE_PIN_EVENT
+    if (irq != NULL && irq->base.base.type == &machine_pin_event_type) {
+        mp_raise_OSError(MP_EBUSY);
+    }
+    #endif
     uint32_t irq_num = self->pin < 16 ? GPIO_combined_low_irqs[gpio_nr] : GPIO_combined_high_irqs[gpio_nr];
     DisableIRQ(irq_num);
     irq->flags = 0;
