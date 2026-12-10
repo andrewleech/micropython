@@ -69,6 +69,26 @@ assert not poll.poll(0)
 poll.unregister(event)
 event.deinit()
 
+# Stream callbacks receive the Python subclass wrapper, not the native base.
+class SubPinEvent(PinEvent):
+    pass
+
+
+drive(0)
+event = SubPinEvent(pin, Pin.IRQ_RISING | Pin.IRQ_FALLING)
+poll.register(event, select.POLLIN)
+assert not poll.poll(0)
+drive(1)
+assert poll.poll(0)
+assert event.read(1) == b"\x01"
+assert not poll.poll(0)
+drive(0)
+assert poll.poll(0)
+assert event.take() == 0
+event.deinit()
+assert poll.poll(0)[0][1] & select.POLLHUP
+poll.unregister(event)
+
 
 async def exercise():
     drive(0)

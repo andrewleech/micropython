@@ -605,7 +605,6 @@ static mp_obj_t machine_pin_event_make_new(const mp_obj_type_t *type, size_t n_a
     GPIO_PinSetInterruptConfig(pin->gpio, pin->pin, IRQ_mapping[trigger]);
     GPIO_PortClearInterruptFlags(pin->gpio, 1U << pin->pin);
     GPIO_PortEnableInterrupts(pin->gpio, 1U << pin->pin);
-    NVIC_SetPriority(IRQn_NONNEG(irq_num), IRQ_PRI_EXTINT);
     EnableIRQ(irq_num);
     MICROPY_END_ATOMIC_SECTION(atomic_state);
     return MP_OBJ_FROM_PTR(self);
@@ -651,6 +650,8 @@ static mp_obj_t machine_pin_event_take(mp_obj_t self_in) {
 static MP_DEFINE_CONST_FUN_OBJ_1(machine_pin_event_take_obj, machine_pin_event_take);
 
 static mp_uint_t machine_pin_event_read(mp_obj_t self_in, void *buf, mp_uint_t size, int *errcode) {
+    self_in = mp_obj_cast_to_native_base(self_in, MP_OBJ_FROM_PTR(&machine_pin_event_type));
+    assert(self_in != MP_OBJ_NULL);
     if (size == 0) {
         return 0;
     }
@@ -664,6 +665,8 @@ static mp_uint_t machine_pin_event_read(mp_obj_t self_in, void *buf, mp_uint_t s
 }
 
 static mp_uint_t machine_pin_event_ioctl(mp_obj_t self_in, mp_uint_t request, uintptr_t arg, int *errcode) {
+    self_in = mp_obj_cast_to_native_base(self_in, MP_OBJ_FROM_PTR(&machine_pin_event_type));
+    assert(self_in != MP_OBJ_NULL);
     machine_pin_event_obj_t *self = MP_OBJ_TO_PTR(self_in);
     if (request == MP_STREAM_POLL) {
         return self->closed ? MP_STREAM_POLL_HUP : self->pending ? (arg & MP_STREAM_POLL_RD) : 0;
