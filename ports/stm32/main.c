@@ -623,6 +623,9 @@ soft_reset:
     #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
     mp_machine_spi_nb_set_shutdown(false);
     #endif
+    #if MICROPY_HW_ENABLE_EVENT_SOURCE
+    mp_hal_event_reset();
+    #endif
 
     // Initialise low-level sub-systems.  Here we need to very basic things like
     // zeroing out memory and resetting any of the sub-systems.  Following this
