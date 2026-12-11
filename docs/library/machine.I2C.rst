@@ -213,3 +213,60 @@ methods are convenience functions to communicate with such devices.
    this argument is not recognised and the address size is always 8 bits).
 
    The method returns ``None``.
+
+Non-blocking operation
+----------------------
+
+Hardware I2C on some ports supports non-blocking operation (currently mimxrt,
+when built with ``MICROPY_PY_MACHINE_I2C_NONBLOCKING=1``).  `SoftI2C` does
+not.  The mode belongs to the bus: all I2C objects for one bus share it.
+Creating the bus again or calling `I2C.deinit()` stops any transaction and
+selects blocking operation.  After `I2C.deinit()`, construct the bus again
+before use; transfers raise ``OSError(EIO)`` until then.
+
+.. method:: I2C.setblocking(flag)
+
+   Select blocking operation (the default) if *flag* is true, or non-blocking
+   operation if it is false.  Raises ``OSError(EOPNOTSUPP)`` if the bus does
+   not support non-blocking operation, and ``OSError(EAGAIN)`` if a
+   transaction is in progress when switching to blocking operation.  An
+   unreported transaction error is raised instead, as for `I2C.flush()`.
+
+In non-blocking mode `readfrom_into`, `writeto`, `writevto`,
+`readfrom_mem_into` and `writeto_mem` start one transaction and return the
+payload length, or ``None`` if a transaction is already in progress.  A bus
+has at most one transaction in progress.  ``writeto(addr, b"")`` starts an
+address probe and returns 0.  `readfrom`, `readfrom_mem` and `scan` raise
+``OSError(EOPNOTSUPP)``.
+
+Unlike `SPI.readinto`, `readfrom_into` and `readfrom_mem_into` return the
+length when the transaction starts, not when it completes, and ``None`` means
+that the bus is busy.  The data is valid once the transaction is complete.
+
+A receive buffer must be a ``bytearray``, ``array`` or a memoryview that
+starts at the beginning of its storage; other buffers raise ``ValueError``.
+A write buffer that is ``bytes`` or meets the same rule is used in place;
+other write data is copied.  Do not resize or change a buffer in use until
+the transaction is complete.  A transfer longer than 65535 bytes, or a memory
+read with a 10-bit address, raises ``OSError(EINVAL)``.
+
+The bus polls as readable and writable when no transaction is in progress,
+so ``select.poll`` and asyncio can wait for completion.
+
+.. method:: I2C.flush()
+
+   Raise ``OSError(EAGAIN)`` while a transaction is in progress.  Otherwise
+   raise the error of the last transaction once (``ENODEV`` if the device
+   did not acknowledge, ``EIO`` for other bus errors), or return ``None``.
+   An error that `flush` did not collect is raised by the next transaction
+   call, which then does not start.
+
+.. method:: I2C.irq(handler=None, trigger=I2C.IRQ_DONE, hard=False)
+
+   Call *handler* as a soft IRQ once for each completed transaction, with or
+   without an error.  Hard IRQs are not supported.  Call `flush` to get the
+   result.  With no arguments, return the IRQ object.
+
+.. data:: I2C.IRQ_DONE
+
+   IRQ trigger for a completed transaction.
