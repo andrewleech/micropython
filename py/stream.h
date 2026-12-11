@@ -48,6 +48,10 @@
 #if MICROPY_STREAMS_DELEGATE_ERROR
 #define MP_STREAM_RAISE_ERROR       (12) // Raise an error with detailed error string
 #endif
+// Allocated unconditionally: 12 is already conditional on
+// MICROPY_STREAMS_DELEGATE_ERROR, and a second config-dependent ioctl number
+// would make the numbering fragile.
+#define MP_STREAM_SET_EVENT_SOURCE  (13) // Declare the stream's wake source(s); see mp_stream_event_source_t
 
 // These poll ioctl values are compatible with Linux
 #define MP_STREAM_POLL_RD       (0x0001)
@@ -69,6 +73,100 @@ struct mp_stream_seek_t {
 #define MP_SEEK_SET (0)
 #define MP_SEEK_CUR (1)
 #define MP_SEEK_END (2)
+
+// Wake source flags returned by MP_STREAM_SET_EVENT_SOURCE. Unsupported
+// streams conventionally return MP_STREAM_ERROR with MP_EINVAL. POSIX poll
+// probes GET_FILENO first and retains that fd unless Register returns
+// SOURCE_FD with a non-negative fd. With zero flags that fd is authoritative;
+// with nonzero flags it is authoritative only with FD_IS_READINESS, otherwise
+// fd_events sets its wake direction. Non-POSIX poll cannot watch fd properties:
+// sets containing SOURCE_SIGNAL use bounded polling if any entry also declares
+// SOURCE_FD or lacks a reliable wake. Sets without SOURCE_SIGNAL retain the
+// port's existing wait behaviour.
+#define MP_STREAM_EVENT_SOURCE_FD        (0x01) // fd in .fd should be watched
+#define MP_STREAM_EVENT_SOURCE_SIGNAL    (0x02) // stream will call cb(ctx)
+#define MP_STREAM_EVENT_FD_IS_READINESS  (0x04) // fd revents ARE readiness; skip my POLL
+#define MP_STREAM_EVENT_FD_DYNAMIC       (0x08) // refresh fd_events before poll
+
+// FD_IS_READINESS together with SOURCE_SIGNAL is not a useful combination: an entry whose
+// readiness comes straight from its own fd (FD_IS_READINESS) never has its MP_STREAM_POLL
+// ioctl consulted by the wait loop, so a callback armed through SOURCE_SIGNAL on the same
+// registration is never the thing that ends up reporting readiness for it. A driver should
+// declare one or the other, not both.
+// Do not combine FD_IS_READINESS and FD_DYNAMIC: refresh writes fd_events
+// directly to the kernel mask, but fd revents are then reported as readiness.
+// SOURCE_FD names a wake fd; fd_events can differ from requested events.
+// Without FD_DYNAMIC its direction must stay valid for the registration.
+// The selected fd number must stay open and unchanged while registered;
+// remove it from all poll sets before closing it. Refresh cannot replace it.
+// Declare every source needed to observe readiness changes.
+
+// Cadences for MP_STREAM_SET_EVENT_SOURCE, distinguished by .op. cb == NULL
+// is not sufficient to tell Refresh and Unregister apart, since Refresh also
+// passes cb == NULL to avoid disturbing an existing arm.
+#define MP_STREAM_EVENT_OP_REGISTER   (0) // entering the poll set
+#define MP_STREAM_EVENT_OP_REFRESH    (1) // re-querying fd_events before a block
+#define MP_STREAM_EVENT_OP_UNREGISTER (2) // leaving the poll set
+
+// Argument structure for MP_STREAM_SET_EVENT_SOURCE, passed as a pointer via
+// the ioctl's uintptr_t arg. .op selects one of three cadences:
+//   OP_REGISTER:   called in VM context, where allocation is permitted, when the
+//                  object first enters a poll set. Return fd, fd_events and flags;
+//                  retain cb/ctx if SOURCE_SIGNAL. events is a snapshot: modifying
+//                  an existing entry does not call Register again.
+//   OP_REFRESH:    before each poll for an armed FD_DYNAMIC entry with an fd.
+//                  A readiness check may have run first, including one that
+//                  found readiness. Only fd_events is used; do not change
+//                  the retained cb/ctx.
+//   OP_UNREGISTER: called at most once per successful SOURCE_SIGNAL registration,
+//                  on explicit removal, with cb/ctx NULL and events zero. A poll
+//                  set has no finaliser.
+// Register and Refresh must not register or unregister an entry in the same
+// poll set, directly or through a callback. The caller must check readiness
+// after registration and before blocking.
+//
+// Register errors and Exception subclasses other than MemoryError are treated
+// as an unsupported ioctl. MemoryError and exceptions outside Exception
+// propagate. Refresh errors retain the previous fd direction; exceptions
+// propagate. Unregister's return value is ignored;
+// exceptions propagate after removal.
+//
+// Poll callers supply the same static callback and NULL context to every
+// registration. A stream can be in multiple poll sets at once.
+// Register must accept repeated registrations with that pair; a stream may
+// keep it armed for its lifetime and treat Unregister as advisory. A stream
+// that retains one pair may reject a different pair with MP_STREAM_ERROR and
+// MP_EBUSY. The poll probe treats that as an unsupported ioctl and falls back
+// to polling. It must not disarm while another poll set may still wait. If it
+// counts registrations, it must tolerate missing Unregister calls after a
+// failed or abandoned registration as well as poll-set collection, and not
+// reject later Register with the shared pair.
+//
+// Publish cb/ctx safely before enabling a concurrent producer, and signal all
+// relevant readiness transitions, not only the Register events snapshot.
+// Publish readiness before calling cb(ctx); the callback is a wake hint, not
+// readiness itself. On teardown, publish and signal HUP or error as applicable
+// to wake remaining waiters before stopping producers and destroying or
+// resetting their state.
+// An ISR or thread may call the callback only where the target's counter and
+// wake implementation support that producer context. Neither ISR safety nor
+// a latched wake is guaranteed on every port.
+typedef struct _mp_stream_event_source_t {
+    // In: cb/ctx are supplied on Register and NULL otherwise. The stream
+    // retains them only for SOURCE_SIGNAL. ctx is opaque and must not point
+    // into movable or short-lived poll-owned storage.
+    void (*cb)(void *ctx);
+    void *ctx;
+    // In: requested MP_STREAM_POLL mask, or zero on Unregister.
+    uint16_t events;
+    // In: operation above.
+    uint8_t op;
+    // Out: fd and flags remain stable for a registration; fd_events is the
+    // kernel wake direction, which can differ from the requested events.
+    int fd;             // -1 if none
+    uint16_t fd_events; // kernel direction for the selected fd
+    uint8_t flags;      // MP_STREAM_EVENT_* flags above
+} mp_stream_event_source_t;
 
 // Stream protocol
 typedef struct _mp_stream_p_t {
