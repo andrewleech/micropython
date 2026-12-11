@@ -135,6 +135,58 @@ Methods
 
     Note: on WiPy this function returns the number of bytes written.
 
+Non-blocking operation
+----------------------
+
+Hardware SPI on some ports supports non-blocking operation (currently stm32
+and mimxrt, when built with ``MICROPY_PY_MACHINE_SPI_NONBLOCKING``).
+`SoftSPI` does not.
+
+.. method:: SPI.setblocking(flag)
+
+   Select blocking operation (the default) if *flag* is true, or non-blocking
+   operation if it is false.  Raises ``OSError(EOPNOTSUPP)`` if the bus does
+   not support it, ``OSError(EBUSY)`` if a system driver uses the bus, and
+   ``OSError(EAGAIN)`` if a transfer or capture is pending when switching to
+   blocking operation.
+
+In non-blocking mode `write` and `write_readinto` start a transfer and
+return the number of bytes, or ``None`` if the bus is busy.  A zero-length
+transfer returns 0.  `read` and `readinto` start a capture and return
+``None``; call them again after completion to collect the bytes, possibly
+in several calls.  With 16-bit frames, lengths count bytes and must be even
+(else ``OSError(EINVAL)``).
+
+The receive buffer of `write_readinto` must be a ``bytearray``, ``array``,
+or a memoryview or ``FrameBuffer`` that starts at the beginning of its
+storage; other buffers raise ``ValueError``.  Other write data is copied.
+Do not resize a buffer in use until `flush` returns or the capture is
+collected or cancelled.
+
+The bus polls writable when a write can start and readable when a read can
+make progress.  One task may use the write path and one the read path.
+
+.. method:: SPI.flush()
+
+   Raise ``OSError(EAGAIN)`` while a write is in progress.  Otherwise raise
+   a pending write error once, or return ``None``.  An uncollected error is
+   raised by the next write instead.
+
+.. method:: SPI.cancel_read()
+
+   Stop or discard a capture.  After return the bus no longer writes to the
+   capture buffer.
+
+.. method:: SPI.irq(handler=None, trigger=SPI.IRQ_DONE, hard=False)
+
+   Call *handler* as a soft IRQ when a transfer completes.  Hard IRQs are not
+   supported.  With no arguments, return the IRQ object.
+
+.. method:: SPI.close()
+
+   Stop any transfer and deinitialise the bus.  Later calls raise
+   ``OSError(EBADF)`` until `init` is called.
+
 Constants
 ---------
 

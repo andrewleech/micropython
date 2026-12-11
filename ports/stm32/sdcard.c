@@ -863,7 +863,19 @@ int sdcard_read_blocks(uint8_t *dest, uint32_t block_num, uint32_t num_blocks) {
 
         #if SDIO_USE_GPDMA
         DMA_HandleTypeDef sd_dma;
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+        int dma_error = dma_init_try(&sd_dma, &SDMMC_DMA, DMA_PERIPH_TO_MEMORY, &sdmmc_handle);
+        if (dma_error) {
+            #if MICROPY_HW_USB_MSC
+            if (usb_msc_sdcard) {
+                restore_irq_pri(basepri);
+            }
+            #endif
+            return -dma_error;
+        }
+        #else
         dma_init(&sd_dma, &SDMMC_DMA, DMA_PERIPH_TO_MEMORY, &sdmmc_handle);
+        #endif
         #if MICROPY_HW_ENABLE_MMCARD
         if (pyb_sdmmc_flags & PYB_SDMMC_FLAG_MMC) {
             sdmmc_handle.mmc.hdmarx = &sd_dma;
@@ -971,7 +983,19 @@ int sdcard_write_blocks(const uint8_t *src, uint32_t block_num, uint32_t num_blo
 
         #if SDIO_USE_GPDMA
         DMA_HandleTypeDef sd_dma;
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+        int dma_error = dma_init_try(&sd_dma, &SDMMC_DMA, DMA_MEMORY_TO_PERIPH, &sdmmc_handle);
+        if (dma_error) {
+            #if MICROPY_HW_USB_MSC
+            if (usb_msc_sdcard) {
+                restore_irq_pri(basepri);
+            }
+            #endif
+            return -dma_error;
+        }
+        #else
         dma_init(&sd_dma, &SDMMC_DMA, DMA_MEMORY_TO_PERIPH, &sdmmc_handle);
+        #endif
         #if MICROPY_HW_ENABLE_MMCARD
         if (pyb_sdmmc_flags & PYB_SDMMC_FLAG_MMC) {
             sdmmc_handle.mmc.hdmatx = &sd_dma;

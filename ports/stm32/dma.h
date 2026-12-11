@@ -168,6 +168,24 @@ extern const dma_descr_t dma_SPI_6_TX;
 void dma_init(DMA_HandleTypeDef *dma, const dma_descr_t *dma_descr, uint32_t dir, void *data);
 void dma_init_handle(DMA_HandleTypeDef *dma, const dma_descr_t *dma_descr, uint32_t dir, void *data);
 void dma_deinit(const dma_descr_t *dma_descr);
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+int dma_init_try(DMA_HandleTypeDef *dma, const dma_descr_t *descr, uint32_t dir, void *data);
+int dma_claim_persistent(const dma_descr_t *descr, bool release_on_idle);
+void dma_persistent_started(const dma_descr_t *descr);
+void dma_release_persistent(const dma_descr_t *descr, bool nohal);
+int dma_nb_claim(const dma_descr_t *tx, const dma_descr_t *rx, void *owner);
+int dma_nb_poll(const dma_descr_t *tx, const dma_descr_t *rx, void *owner);
+void dma_nb_release(const dma_descr_t *tx, const dma_descr_t *rx, void *owner, bool fault);
+void dma_nb_reap_idle(const dma_descr_t *descr);
+int dma_legacy_claim_pair(const dma_descr_t *tx, const dma_descr_t *rx, void *owner);
+void dma_legacy_release_pair(const dma_descr_t *tx, const dma_descr_t *rx, void *owner);
+void dma_legacy_fault_pair(const dma_descr_t *tx, const dma_descr_t *rx, void *owner);
+int dma_nb_init(DMA_HandleTypeDef *dma, const dma_descr_t *descr, uint32_t dir, void *data, bool halfword);
+void dma_nb_deinit(const dma_descr_t *descr);
+void dma_nb_mask_irq(const dma_descr_t *descr);
+int dma_nb_stop(const dma_descr_t *descr);
+#endif
 void dma_invalidate_channel(const dma_descr_t *dma_descr);
 
 // API that configures the DMA directly and does not use the HAL.
