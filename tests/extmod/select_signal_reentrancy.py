@@ -3,7 +3,7 @@ try:
     import select
 
     SelectSignalStream().wait_active
-except (NameError, AttributeError):
+except (ImportError, NameError, AttributeError):
     print("SKIP")
     raise SystemExit
 
