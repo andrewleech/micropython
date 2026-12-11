@@ -1,5 +1,9 @@
 # This list of package files doesn't include task.py because that's provided
 # by the C module.
+#
+# The optional profiler is frozen with include(..., profile=True).
+options.defaults(profile=False)
+
 package(
     "asyncio",
     (
@@ -10,7 +14,8 @@ package(
         "lock.py",
         "queue.py",
         "stream.py",
-    ),
+    )
+    + (("profile.py",) if options.profile else ()),
     base_path="..",
     opt=3,
 )

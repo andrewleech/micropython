@@ -30,6 +30,10 @@
 #include "py/mphal.h"
 #include "py/stream.h"
 
+#ifndef MICROPY_PY_ASYNCIO_PROFILE
+#define MICROPY_PY_ASYNCIO_PROFILE (0)
+#endif
+
 #if MICROPY_PY_ASYNCIO
 
 // Used when task cannot be guaranteed to be non-NULL.
@@ -562,6 +566,176 @@ static MP_DEFINE_CONST_OBJ_TYPE(
 
 #endif // MICROPY_PY_ASYNCIO_THREADSAFEFLAG
 
+#if MICROPY_PY_ASYNCIO_PROFILE
+
+typedef struct {
+    mp_uint_t count;
+    mp_uint_t total;
+    mp_uint_t max;
+} asyncio_profile_stat_t;
+
+typedef struct {
+    mp_uint_t timestamp;
+    mp_uint_t duration;
+    mp_uint_t slot;
+} asyncio_profile_record_t;
+
+typedef struct {
+    mp_obj_base_t base;
+    size_t slots;
+    size_t ring_size;
+    size_t ring_next;
+    size_t ring_count;
+    mp_uint_t threshold;
+    asyncio_profile_stat_t *stats;
+    asyncio_profile_record_t *ring;
+} asyncio_profile_t;
+
+static mp_obj_t asyncio_profile_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args) {
+    mp_arg_check_num(n_args, n_kw, 3, 3, false);
+    mp_int_t slots = mp_obj_get_int(args[0]);
+    mp_int_t ring_size = mp_obj_get_int(args[1]);
+    mp_int_t threshold = mp_obj_get_int(args[2]);
+    if (slots < 0 || ring_size < 0 || threshold < 0
+        || (size_t)slots > SIZE_MAX / sizeof(asyncio_profile_stat_t)
+        || (size_t)ring_size > SIZE_MAX / sizeof(asyncio_profile_record_t)) {
+        mp_raise_ValueError(MP_ERROR_TEXT("invalid profile size or threshold"));
+    }
+    asyncio_profile_t *self = mp_obj_malloc(asyncio_profile_t, type);
+    self->slots = slots;
+    self->ring_size = ring_size;
+    self->ring_next = 0;
+    self->ring_count = 0;
+    self->threshold = threshold;
+    self->stats = NULL;
+    self->ring = NULL;
+    if (slots) {
+        self->stats = m_new0(asyncio_profile_stat_t, slots);
+    }
+    if (ring_size) {
+        self->ring = m_new0(asyncio_profile_record_t, ring_size);
+    }
+    return MP_OBJ_FROM_PTR(self);
+}
+
+static void asyncio_profile_record(asyncio_profile_t *self, size_t slot, mp_uint_t start) {
+    const mp_uint_t mask = MICROPY_PY_TIME_TICKS_PERIOD - 1;
+    mp_uint_t duration = (mp_hal_ticks_us() - start) & mask;
+    asyncio_profile_stat_t *stat = &self->stats[slot];
+    // Saturate at the largest small integer, even on ports without long integers.
+    if (stat->count < MP_SMALL_INT_MAX) {
+        ++stat->count;
+    }
+    if (duration > (mp_uint_t)MP_SMALL_INT_MAX - stat->total) {
+        stat->total = MP_SMALL_INT_MAX;
+    } else {
+        stat->total += duration;
+    }
+    if (duration > stat->max) {
+        stat->max = duration;
+    }
+    if (self->ring_size && duration >= self->threshold) {
+        asyncio_profile_record_t *record = &self->ring[self->ring_next];
+        record->timestamp = start & mask;
+        record->duration = duration;
+        record->slot = slot;
+        if (++self->ring_next == self->ring_size) {
+            self->ring_next = 0;
+        }
+        if (self->ring_count < self->ring_size) {
+            ++self->ring_count;
+        }
+    }
+}
+
+static mp_obj_t asyncio_profile_step(size_t n_args, const mp_obj_t *args) {
+    (void)n_args;
+    asyncio_profile_t *self = MP_OBJ_TO_PTR(args[0]);
+    mp_int_t slot = mp_obj_get_int(args[3]);
+    if (slot < 0 || (size_t)slot >= self->slots) {
+        mp_raise_msg(&mp_type_IndexError, MP_ERROR_TEXT("profile slot"));
+    }
+    mp_uint_t start = mp_hal_ticks_us();
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        mp_obj_t method[3];
+        mp_load_method(args[1], args[2] == mp_const_none ? MP_QSTR_send : MP_QSTR_throw, method);
+        method[2] = args[2];
+        mp_obj_t result = mp_call_method_n_kw(1, 0, method);
+        nlr_pop();
+        asyncio_profile_record(self, slot, start);
+        return result;
+    }
+    asyncio_profile_record(self, slot, start);
+    nlr_jump(nlr.ret_val);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(asyncio_profile_step_obj, 4, 4, asyncio_profile_step);
+
+static mp_obj_t asyncio_profile_stats(mp_obj_t self_in) {
+    asyncio_profile_t *self = MP_OBJ_TO_PTR(self_in);
+    mp_obj_t list = mp_obj_new_list(0, NULL);
+    for (size_t i = 0; i < self->slots; ++i) {
+        asyncio_profile_stat_t *stat = &self->stats[i];
+        mp_obj_t items[] = {
+            MP_OBJ_NEW_SMALL_INT(stat->count),
+            MP_OBJ_NEW_SMALL_INT(stat->total),
+            MP_OBJ_NEW_SMALL_INT(stat->max),
+        };
+        mp_obj_list_append(list, mp_obj_new_tuple(3, items));
+    }
+    return list;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(asyncio_profile_stats_obj, asyncio_profile_stats);
+
+static mp_obj_t asyncio_profile_records(mp_obj_t self_in) {
+    asyncio_profile_t *self = MP_OBJ_TO_PTR(self_in);
+    mp_obj_t list = mp_obj_new_list(0, NULL);
+    size_t index = self->ring_count == self->ring_size ? self->ring_next : 0;
+    for (size_t i = 0; i < self->ring_count; ++i) {
+        asyncio_profile_record_t *record = &self->ring[index];
+        mp_obj_t items[] = {
+            MP_OBJ_NEW_SMALL_INT(record->timestamp),
+            MP_OBJ_NEW_SMALL_INT(record->duration),
+            MP_OBJ_NEW_SMALL_INT(record->slot),
+        };
+        mp_obj_list_append(list, mp_obj_new_tuple(3, items));
+        if (++index == self->ring_size) {
+            index = 0;
+        }
+    }
+    return list;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(asyncio_profile_records_obj, asyncio_profile_records);
+
+static mp_obj_t asyncio_profile_reset(mp_obj_t self_in) {
+    asyncio_profile_t *self = MP_OBJ_TO_PTR(self_in);
+    if (self->slots) {
+        memset(self->stats, 0, self->slots * sizeof(*self->stats));
+    }
+    self->ring_next = 0;
+    self->ring_count = 0;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(asyncio_profile_reset_obj, asyncio_profile_reset);
+
+static const mp_rom_map_elem_t asyncio_profile_locals_dict_table[] = {
+    { MP_ROM_QSTR(MP_QSTR_step), MP_ROM_PTR(&asyncio_profile_step_obj) },
+    { MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&asyncio_profile_stats_obj) },
+    { MP_ROM_QSTR(MP_QSTR_records), MP_ROM_PTR(&asyncio_profile_records_obj) },
+    { MP_ROM_QSTR(MP_QSTR_reset), MP_ROM_PTR(&asyncio_profile_reset_obj) },
+};
+static MP_DEFINE_CONST_DICT(asyncio_profile_locals_dict, asyncio_profile_locals_dict_table);
+
+static MP_DEFINE_CONST_OBJ_TYPE(
+    asyncio_profile_type,
+    MP_QSTR_Profile,
+    MP_TYPE_FLAG_NONE,
+    make_new, asyncio_profile_make_new,
+    locals_dict, &asyncio_profile_locals_dict
+    );
+
+#endif
+
 /******************************************************************************/
 // C-level asyncio module
 
@@ -572,6 +746,9 @@ static const mp_rom_map_elem_t mp_module_asyncio_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_PrioTaskQueue), MP_ROM_PTR(&prio_task_queue_type) },
     #endif
     { MP_ROM_QSTR(MP_QSTR_Task), MP_ROM_PTR(&task_type) },
+    #if MICROPY_PY_ASYNCIO_PROFILE
+    { MP_ROM_QSTR(MP_QSTR_Profile), MP_ROM_PTR(&asyncio_profile_type) },
+    #endif
     #if MICROPY_PY_ASYNCIO_THREADSAFEFLAG
     { MP_ROM_QSTR(MP_QSTR__ThreadSafeFlag), MP_ROM_PTR(&mp_type_threadsafeflag) },
     #endif

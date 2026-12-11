@@ -519,3 +519,82 @@ Event Loop
 
     Call the current exception handler.  The argument *context* is passed through and
     is a dictionary containing keys: ``'message'``, ``'exception'``, ``'future'``.
+
+Profiling
+---------
+
+The optional ``asyncio.profile`` module measures how long each task step and each
+I/O readiness poll takes.  It is not part of the default ``asyncio`` frozen module
+and must be frozen in or copied to the filesystem.  A manifest enables it with
+``include("$(MPY_DIR)/extmod/asyncio", profile=True)``.
+
+Nothing is measured, and the normal event loop is unchanged, until the profiler is
+enabled.  It replaces the loop with a profiled copy for later runs, so call
+:func:`profile.enable` before :func:`asyncio.run` or ``Loop.run_forever()``::
+
+    import asyncio, asyncio.profile
+
+    asyncio.profile.enable(threshold_us=1000)
+    asyncio.run(main())
+    asyncio.profile.report()
+
+Each step of a task (one ``send`` or ``throw`` of its coroutine) is timed with
+:func:`time.ticks_us` and added to the count, total and maximum of the coroutine's
+function name.  Each poll is timed separately for the ``select`` call and for
+the handling of the streams it reported ready.  The report separates elapsed
+time in zero-timeout calls from calls with a positive or open-ended timeout.
+These measurements include polling and any stream callbacks, and do not measure
+CPU time, idle time or wake-up latency.  The report also shows task and dispatch
+time and the remaining wall time in the loop, including profiler overhead.
+Wall time has millisecond resolution, so shares and the residual are approximate.
+
+.. function:: profile.enable(threshold_us=0, tasks=32, ring=64)
+
+    Use the profiled loop for the next run.  Task steps and polls taking at least
+    *threshold_us* are also written, with a timestamp, to a ring of the last *ring*
+    records; a poll's threshold uses select elapsed time plus dispatch time.
+    Shorter events only update the counters.  Counters are kept for *tasks*
+    names, the last slot holds all others as ``(other)``.  The threshold saves
+    storage, not the cost of reading the clock twice per step.  The profiler does
+    not allocate while the loop runs, except once for each new coroutine to look up
+    its name.  Step times of such a coroutine started with the heap locked are
+    counted under ``(other)``.
+
+.. function:: profile.disable()
+
+    Use the normal loop for the next run.  The measurements are kept.
+
+.. function:: profile.reset()
+
+    Clear the counters and the ring.
+
+.. function:: profile.report(file=None, ring=False)
+
+    Print the tables to *file* (default ``sys.stdout``), and the ring records if
+    *ring* is true.
+
+.. function:: profile.stats()
+              profile.poll_stats()
+              profile.records()
+              profile.wall_ms()
+
+    The measurements as Python objects: ``(name, count, total_us, max_us)`` for
+    each task name, the poll counters as a dictionary, the ring records and the
+    milliseconds spent in the profiled loop.  The poll dictionary provides
+    ``sweeps``, ``sweep_us`` and ``sweep_max`` for zero-timeout select calls;
+    ``waits``, ``wait_us`` and ``wait_max`` for positive or open-ended calls;
+    and ``dispatches``, ``dispatch_us``, ``dispatch_max`` and ``ready`` for
+    handling ready streams.  Times and maxima are in microseconds.
+
+    Ring records are ``(timestamp_ms, duration_us, kind, what, extra)``.
+    For task steps, ``what`` is the task name and ``extra`` is zero.  For
+    polls, ``kind`` is ``sweep`` or ``wait``, ``duration_us`` is the select
+    elapsed time, ``what`` is the number of streams still registered after
+    dispatch, and ``extra`` is dispatch time in microseconds.
+
+The optional ``MICROPY_PY_ASYNCIO_PROFILE`` build option provides a C task
+profiling helper used by ``asyncio.profile`` when available.  It is disabled
+by default.  Its count and total for each task slot saturate at the largest
+small integer.  Tick timestamps and durations wrap with the port's tick
+period, so long-running measurements require care.  Profiling adds runtime
+and memory overhead and can affect the timings it measures.
