@@ -31,6 +31,8 @@
 
 #include "py/runtime.h"
 #include "py/mphal.h"
+#include "py/stream.h"
+#include "py/mperrno.h"
 #include "shared/runtime/mpirq.h"
 #include "extmod/virtpin.h"
 #include "pin.h"
@@ -83,6 +85,25 @@ static const uint16_t GPIO_combined_high_irqs[] = GPIO_COMBINED_HIGH_IRQS;
 static const uint16_t IRQ_mapping[] = {kGPIO_NoIntmode, kGPIO_IntRisingEdge, kGPIO_IntFallingEdge, kGPIO_IntRisingOrFallingEdge};
 #define GET_PIN_IRQ_INDEX(gpio_nr, pin) ((gpio_nr - 1) * 32 + pin)
 
+#if MICROPY_PY_MACHINE_PIN_EVENT
+typedef struct _machine_pin_event_obj_t {
+    machine_pin_irq_obj_t irq;
+    void (*callback)(void *);
+    void *callback_ctx;
+    volatile uint8_t pending;
+    volatile uint8_t level;
+    volatile uint8_t closed;
+} machine_pin_event_obj_t;
+
+static void machine_pin_event_signal(machine_pin_event_obj_t *event, GPIO_Type *gpio, int pin) {
+    event->level = GPIO_PinRead(gpio, pin);
+    event->pending = 1;
+    if (event->callback != NULL) {
+        event->callback(event->callback_ctx);
+    }
+}
+#endif
+
 int GPIO_get_instance(GPIO_Type *gpio) {
     int gpio_nr;
     for (gpio_nr = 0; gpio_nr < ARRAY_SIZE(gpiobases); gpio_nr++) {
@@ -113,6 +134,12 @@ __attribute__((section(".ram_functions"))) void call_handler(GPIO_Type *gpio, in
             #endif
             machine_pin_irq_obj_t *irq = MP_STATE_PORT(machine_pin_irq_objects[index]);
             if (irq != NULL) {
+                #if MICROPY_PY_MACHINE_PIN_EVENT
+                if (irq->base.base.type == &machine_pin_event_type) {
+                    machine_pin_event_signal((machine_pin_event_obj_t *)irq, gpio, pin);
+                    continue;
+                }
+                #endif
                 irq->flags = irq->trigger;
                 mp_irq_handler(&irq->base);
             }
@@ -407,6 +434,13 @@ void mp_hal_pin_interrupt(mp_hal_pin_obj_t pin, mp_obj_t handler, mp_uint_t trig
         return;
     }
 
+    #if MICROPY_PY_MACHINE_PIN_EVENT
+    machine_pin_irq_obj_t *owner = MP_STATE_PORT(machine_pin_irq_objects[index]);
+    if (owner != NULL && owner->base.base.type == &machine_pin_event_type) {
+        mp_raise_OSError(MP_EBUSY);
+    }
+    #endif
+
     uint32_t irq_num = self->pin < 16 ? GPIO_combined_low_irqs[gpio_nr] : GPIO_combined_high_irqs[gpio_nr];
     assert(irq_num >= 0); // possible values include NotAvail_IRQn=-128, but in practice that never occurs
 
@@ -466,6 +500,11 @@ static mp_obj_t machine_pin_irq(size_t n_args, const mp_obj_t *pos_args, mp_map_
         mp_raise_ValueError(MP_ERROR_TEXT("IRQ not supported on given Pin"));
     }
     machine_pin_irq_obj_t *irq = MP_STATE_PORT(machine_pin_irq_objects[index]);
+    #if MICROPY_PY_MACHINE_PIN_EVENT
+    if (irq != NULL && irq->base.base.type == &machine_pin_event_type) {
+        mp_raise_OSError(MP_EBUSY);
+    }
+    #endif
 
     if (args[ARG_handler].u_obj == mp_const_none) {
         // remove the IRQ from the table, leave it to gc to free it.
@@ -519,6 +558,169 @@ static mp_obj_t machine_pin_irq(size_t n_args, const mp_obj_t *pos_args, mp_map_
     return MP_OBJ_FROM_PTR(irq);
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(machine_pin_irq_obj, 1, machine_pin_irq);
+
+#if MICROPY_PY_MACHINE_PIN_EVENT
+static mp_obj_t machine_pin_event_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args) {
+    mp_arg_check_num(n_args, n_kw, 1, 2, false);
+    const machine_pin_obj_t *pin = pin_find(args[0]);
+    mp_int_t trigger = n_args == 2 ? mp_obj_get_int(args[1]) : 3;
+    if (trigger < 1 || trigger > 3) {
+        mp_raise_ValueError(MP_ERROR_TEXT("IRQ mode not supported"));
+    }
+    uint32_t gpio_nr = GPIO_get_instance(pin->gpio);
+    uint32_t index = GET_PIN_IRQ_INDEX(gpio_nr, pin->pin);
+    if (gpio_nr == 0 || index >= ARRAY_SIZE(MP_STATE_PORT(machine_pin_irq_objects))) {
+        mp_raise_ValueError(MP_ERROR_TEXT("IRQ not supported on given Pin"));
+    }
+    int irq_num = (int16_t)(pin->pin < 16 ? GPIO_combined_low_irqs[gpio_nr] : GPIO_combined_high_irqs[gpio_nr]);
+    if (irq_num < 0) {
+        mp_raise_ValueError(MP_ERROR_TEXT("IRQ not supported on given Pin"));
+    }
+    #if MICROPY_PY_NETWORK_CYW43
+    const machine_pin_obj_t *wake = MICROPY_HW_WL_HOST_WAKE;
+    if (pin->gpio == wake->gpio && pin->pin == wake->pin) {
+        mp_raise_OSError(MP_EBUSY);
+    }
+    #endif
+    if (MP_STATE_PORT(machine_pin_irq_objects[index]) != NULL || (pin->gpio->IMR & (1U << pin->pin))) {
+        mp_raise_OSError(MP_EBUSY);
+    }
+
+    machine_pin_event_obj_t *self = mp_obj_malloc(machine_pin_event_obj_t, type);
+    self->irq.base.parent = MP_OBJ_FROM_PTR(pin);
+    self->irq.base.methods = NULL;
+    self->irq.base.handler = mp_const_none;
+    self->irq.base.ishard = false;
+    self->irq.flags = 0;
+    self->irq.trigger = 0;
+    self->callback = NULL;
+    self->callback_ctx = NULL;
+    self->pending = 0;
+    self->level = 0;
+    self->closed = 0;
+
+    mp_uint_t atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    uint32_t group_mask = pin->pin < 16 ? 0xffffU : 0xffff0000U;
+    if (!(NVIC->ISER[(uint32_t)irq_num >> 5] & (1U << (irq_num & 31)))
+        && !(pin->gpio->IMR & group_mask)) {
+        NVIC_SetPriority(IRQn_NONNEG(irq_num), IRQ_PRI_EXTINT);
+    }
+    MP_STATE_PORT(machine_pin_irq_objects[index]) = &self->irq;
+    GPIO_PortDisableInterrupts(pin->gpio, 1U << pin->pin);
+    GPIO_PinSetInterruptConfig(pin->gpio, pin->pin, IRQ_mapping[trigger]);
+    GPIO_PortClearInterruptFlags(pin->gpio, 1U << pin->pin);
+    GPIO_PortEnableInterrupts(pin->gpio, 1U << pin->pin);
+    EnableIRQ(irq_num);
+    MICROPY_END_ATOMIC_SECTION(atomic_state);
+    return MP_OBJ_FROM_PTR(self);
+}
+
+static mp_obj_t machine_pin_event_deinit(mp_obj_t self_in) {
+    machine_pin_event_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    mp_uint_t atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    if (!self->closed) {
+        const machine_pin_obj_t *pin = MP_OBJ_TO_PTR(self->irq.base.parent);
+        uint32_t index = GET_PIN_IRQ_INDEX(GPIO_get_instance(pin->gpio), pin->pin);
+        GPIO_PortDisableInterrupts(pin->gpio, 1U << pin->pin);
+        GPIO_PortClearInterruptFlags(pin->gpio, 1U << pin->pin);
+        MP_STATE_PORT(machine_pin_irq_objects[index]) = NULL;
+        self->closed = 1;
+        self->pending = 0;
+    }
+    void (*callback)(void *) = self->callback;
+    void *ctx = self->callback_ctx;
+    MICROPY_END_ATOMIC_SECTION(atomic_state);
+    if (callback != NULL) {
+        callback(ctx);
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(machine_pin_event_deinit_obj, machine_pin_event_deinit);
+
+static int machine_pin_event_consume(machine_pin_event_obj_t *self) {
+    mp_uint_t atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    int result = self->closed ? -2 : self->pending ? self->level : -1;
+    self->pending = 0;
+    MICROPY_END_ATOMIC_SECTION(atomic_state);
+    return result;
+}
+
+static mp_obj_t machine_pin_event_take(mp_obj_t self_in) {
+    int value = machine_pin_event_consume(MP_OBJ_TO_PTR(self_in));
+    if (value == -2) {
+        mp_raise_OSError(MP_EBADF);
+    }
+    return value < 0 ? mp_const_none : MP_OBJ_NEW_SMALL_INT(value);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(machine_pin_event_take_obj, machine_pin_event_take);
+
+static mp_uint_t machine_pin_event_read(mp_obj_t self_in, void *buf, mp_uint_t size, int *errcode) {
+    self_in = mp_obj_cast_to_native_base(self_in, MP_OBJ_FROM_PTR(&machine_pin_event_type));
+    assert(self_in != MP_OBJ_NULL);
+    if (size == 0) {
+        return 0;
+    }
+    int value = machine_pin_event_consume(MP_OBJ_TO_PTR(self_in));
+    if (value < 0) {
+        *errcode = value == -2 ? MP_EBADF : MP_EAGAIN;
+        return MP_STREAM_ERROR;
+    }
+    *(uint8_t *)buf = value;
+    return 1;
+}
+
+static mp_uint_t machine_pin_event_ioctl(mp_obj_t self_in, mp_uint_t request, uintptr_t arg, int *errcode) {
+    self_in = mp_obj_cast_to_native_base(self_in, MP_OBJ_FROM_PTR(&machine_pin_event_type));
+    assert(self_in != MP_OBJ_NULL);
+    machine_pin_event_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    if (request == MP_STREAM_POLL) {
+        return self->closed ? MP_STREAM_POLL_HUP : self->pending ? (arg & MP_STREAM_POLL_RD) : 0;
+    }
+    if (request == MP_STREAM_SET_EVENT_SOURCE) {
+        mp_stream_event_source_t *source = (mp_stream_event_source_t *)arg;
+        if (source->op == MP_STREAM_EVENT_OP_REGISTER) {
+            mp_uint_t atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+            bool busy = self->callback != NULL && (self->callback != source->cb || self->callback_ctx != source->ctx);
+            if (!busy) {
+                self->callback_ctx = source->ctx;
+                self->callback = source->cb;
+            }
+            MICROPY_END_ATOMIC_SECTION(atomic_state);
+            if (busy) {
+                *errcode = MP_EBUSY;
+                return MP_STREAM_ERROR;
+            }
+            source->fd = -1;
+            source->fd_events = 0;
+            source->flags = MP_STREAM_EVENT_SOURCE_SIGNAL;
+        }
+        return 0;
+    }
+    *errcode = MP_EINVAL;
+    return MP_STREAM_ERROR;
+}
+
+static const mp_stream_p_t machine_pin_event_stream = {
+    .read = machine_pin_event_read,
+    .ioctl = machine_pin_event_ioctl,
+};
+
+static const mp_rom_map_elem_t machine_pin_event_locals_table[] = {
+    { MP_ROM_QSTR(MP_QSTR_read), MP_ROM_PTR(&mp_stream_read_obj) },
+    { MP_ROM_QSTR(MP_QSTR_take), MP_ROM_PTR(&machine_pin_event_take_obj) },
+    { MP_ROM_QSTR(MP_QSTR_deinit), MP_ROM_PTR(&machine_pin_event_deinit_obj) },
+};
+static MP_DEFINE_CONST_DICT(machine_pin_event_locals, machine_pin_event_locals_table);
+
+MP_DEFINE_CONST_OBJ_TYPE(
+    machine_pin_event_type,
+    MP_QSTR_PinEvent,
+    MP_TYPE_FLAG_NONE,
+    make_new, machine_pin_event_make_new,
+    protocol, &machine_pin_event_stream,
+    locals_dict, &machine_pin_event_locals
+    );
+#endif
 
 static const mp_rom_map_elem_t machine_pin_locals_dict_table[] = {
     // instance methods
@@ -604,6 +806,11 @@ static mp_uint_t machine_pin_irq_trigger(mp_obj_t self_in, mp_uint_t new_trigger
     machine_pin_obj_t *self = MP_OBJ_TO_PTR(self_in);
     uint32_t gpio_nr = GPIO_get_instance(self->gpio);
     machine_pin_irq_obj_t *irq = MP_STATE_PORT(machine_pin_irq_objects[GET_PIN_IRQ_INDEX(gpio_nr, self->pin)]);
+    #if MICROPY_PY_MACHINE_PIN_EVENT
+    if (irq != NULL && irq->base.base.type == &machine_pin_event_type) {
+        mp_raise_OSError(MP_EBUSY);
+    }
+    #endif
     uint32_t irq_num = self->pin < 16 ? GPIO_combined_low_irqs[gpio_nr] : GPIO_combined_high_irqs[gpio_nr];
     DisableIRQ(irq_num);
     irq->flags = 0;
