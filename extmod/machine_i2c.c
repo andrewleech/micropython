@@ -349,6 +349,7 @@ void mp_machine_i2c_nb_done(mp_machine_i2c_nb_t *nb, int err) {
         MP_STATE_VM(machine_i2c_nb_root)[nb->index * 2] = NULL;
         MP_STATE_VM(machine_i2c_nb_root)[nb->index * 2 + 1] = NULL;
         nb->state = MP_MACHINE_I2C_NB_DONE;
+        MP_MACHINE_NB_EVENT_SIGNAL(nb);
         mp_irq_obj_t *irq = MP_STATE_VM(machine_i2c_irq)[nb->index];
         if (irq != NULL && nb->irq_trigger) {
             nb->irq_pending = true;
@@ -488,6 +489,12 @@ mp_uint_t mp_machine_i2c_stream_ioctl(mp_obj_t self_in, mp_uint_t request, uintp
     if (request == MP_STREAM_POLL) {
         return nb->state == MP_MACHINE_I2C_NB_BUSY ? 0 : arg & (MP_STREAM_POLL_RD | MP_STREAM_POLL_WR);
     }
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    if (request == MP_STREAM_SET_EVENT_SOURCE) {
+        const mp_machine_i2c_p_t *i2c_p = MP_OBJ_TYPE_GET_SLOT(mp_obj_get_type(self_in), protocol);
+        return mp_machine_nb_set_event_source((mp_machine_nb_common_t *)nb, i2c_p->nb_event_source, arg, errcode);
+    }
+    #endif
     if (request == MP_STREAM_FLUSH || request == MP_STREAM_TIMEOUT) {
         if (request == MP_STREAM_TIMEOUT && arg == 0) {
             nb->mode_nb = 1;
@@ -525,6 +532,7 @@ void mp_machine_i2c_nb_reconfigure(mp_obj_base_t *obj) {
     nb->irq_trigger = 0;
     nb->irq_pending = 0;
     MICROPY_END_ATOMIC_SECTION(atomic_state);
+    MP_MACHINE_NB_EVENT_SIGNAL(nb);
 }
 
 void mp_machine_i2c_nb_soft_reset(void) {

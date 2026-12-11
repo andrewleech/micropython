@@ -39,6 +39,9 @@
 #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && defined(DMA_REQ_SRC_RX) && defined(DMA_REQ_SRC_TX)
 #include "dma_manager.h"
 #define MIMXRT_SPI_NONBLOCKING (1)
+#if MICROPY_PY_SELECT_EVENT_SOURCE
+#include "shared/runtime/softtimer.h"
+#endif
 #endif
 
 #define DEFAULT_SPI_ID          (0)
@@ -105,6 +108,9 @@ typedef struct {
     int tx_channel, rx_channel;
     bool claimed, legacy_active, bounce_all, rx_done, tx_done, peripheral_done;
     bool segment_rx_done, segment_tx_done;
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    soft_timer_entry_t deadline_timer;
+    #endif
 } spi_dma_state_t;
 
 typedef struct {
@@ -121,6 +127,22 @@ AT_NONCACHEABLE_SECTION_ALIGN(static spi_dma_memory_t spi_dma_memory[MICROPY_HW_
 static const dma_request_source_t spi_dma_rx_sources[] = DMA_REQ_SRC_RX;
 static const dma_request_source_t spi_dma_tx_sources[] = DMA_REQ_SRC_TX;
 static const IRQn_Type spi_dma_irqs[] = LPSPI_IRQS;
+
+#if MICROPY_PY_SELECT_EVENT_SOURCE
+// Readiness changes made here rather than in mp_machine_spi_nb_hardware_done(): DMA
+// channels and the legacy flag gate POLL for every bus, and POLL reports a transfer past
+// its deadline as ready.
+static void machine_spi_nb_signal_all(void) {
+    for (size_t i = 0; i < MP_ARRAY_SIZE(spi_dma_state); ++i) {
+        MP_MACHINE_NB_EVENT_SIGNAL(&spi_dma_state[i].nb);
+    }
+}
+
+static void machine_spi_nb_deadline(soft_timer_entry_t *entry) {
+    spi_dma_state_t *state = (spi_dma_state_t *)((uint8_t *)entry - offsetof(spi_dma_state_t, deadline_timer));
+    MP_MACHINE_NB_EVENT_SIGNAL(&state->nb);
+}
+#endif
 #endif
 
 bool lpspi_set_iomux(int8_t spi, uint8_t drive, int8_t cs) {
@@ -426,6 +448,9 @@ SPI_DMA_IRQ_HANDLER(6)
 
 static int machine_spi_nb_cleanup(mp_obj_base_t *obj, bool aborting) {
     spi_dma_state_t *state = machine_spi_dma_state(obj);
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    soft_timer_remove(&state->deadline_timer);
+    #endif
     if (!state->claimed) {
         return 0;
     }
@@ -473,6 +498,9 @@ static int machine_spi_nb_cleanup(mp_obj_base_t *obj, bool aborting) {
             memcpy(state->xfer.dst + state->xfer.len - state->tail, memory->tail, state->tail);
         }
     }
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    machine_spi_nb_signal_all();
+    #endif
     return 0;
 }
 
@@ -491,7 +519,8 @@ static int machine_spi_nb_start(mp_obj_base_t *obj, const mp_machine_spi_nb_xfer
     uint32_t baud = state->baudrate;
     uint64_t wire_ms = baud ? ((uint64_t)xfer->len * 8000 + baud - 1) / baud : UINT32_MAX;
     wire_ms += ((uint64_t)(xfer->len / (state->bits / 8)) * state->gap_ns + 999999) / 1000000;
-    if (!baud || wire_ms > (INT32_MAX - 100) / 2) {
+    // Keep the deadline timer delay (wire_ms * 2 + 102) within soft_timer_ticks_diff's range.
+    if (!baud || wire_ms > (INT32_MAX - 102) / 2) {
         if (machine_spi_nb_cleanup(obj, true)) {
             state->nb.state = NB_FAULT;
             return MP_EIO;
@@ -499,6 +528,11 @@ static int machine_spi_nb_start(mp_obj_base_t *obj, const mp_machine_spi_nb_xfer
         return MP_EINVAL;
     }
     state->nb.deadline_ms = mp_hal_ticks_ms() + wire_ms * 2 + 100;
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    // The soft timer counts SysTick ms, which is not in phase with ticks_ms.
+    soft_timer_static_init(&state->deadline_timer, SOFT_TIMER_MODE_ONE_SHOT, 0, machine_spi_nb_deadline);
+    soft_timer_insert(&state->deadline_timer, wire_ms * 2 + 100 + 2);
+    #endif
     mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
     if (state->nb.abort_requested) {
         MICROPY_END_ATOMIC_SECTION(irq_state);
@@ -613,6 +647,7 @@ static void machine_spi_legacy_leave(mp_obj_base_t *obj) {
     state->legacy_active = false;
     state->nb.external_busy = false;
     MICROPY_END_ATOMIC_SECTION(irq_state);
+    MP_MACHINE_NB_EVENT_SIGNAL(&state->nb);
 }
 
 void machine_spi_deinit_all(void) {
@@ -839,6 +874,9 @@ static const mp_machine_spi_p_t machine_spi_p = {
     .nb_poll = machine_spi_nb_poll,
     .nb_in_irq = machine_spi_nb_in_irq,
     .nb_irqs_disabled = machine_spi_nb_irqs_disabled,
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    .nb_event_source = true,
+    #endif
     #endif
 };
 
