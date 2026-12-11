@@ -114,9 +114,6 @@ typedef struct _poll_set_t {
     unsigned short n_signal_nofd;
     #endif
     #endif
-    #if MICROPY_PY_SELECT_EVENT_SOURCE && !MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
-    uint32_t signal_seen;
-    #endif
 } poll_set_t;
 
 static void poll_set_init(poll_set_t *poll_set, size_t n) {
@@ -141,9 +138,6 @@ static void poll_set_init(poll_set_t *poll_set, size_t n) {
     poll_set->used = 0;
     poll_set->pollfds = NULL;
     #endif
-    #endif
-    #if MICROPY_PY_SELECT_EVENT_SOURCE && !MICROPY_PY_SELECT_POSIX_OPTIMISATIONS
-    poll_set->signal_seen = MICROPY_EVENT_SIGNAL_COUNT_GET();
     #endif
 }
 
@@ -966,6 +960,13 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
     #else
 
     #if MICROPY_PY_SELECT_EVENT_SOURCE
+    // This invocation's own snapshot of the signal counter, on the stack rather than in
+    // the poll set. A callback pumped during this wait can re-enter the same poll set, and
+    // the inner invocation owns its own snapshot: a raise the inner poll consumes is not
+    // discharged here, so this invocation still sees the movement and asks the sources.
+    // Updating it each pass keeps the no-event wait bounded; a frozen entry value would
+    // re-sweep and skip the wait forever after any unrelated raise.
+    uint32_t signal_seen = MICROPY_EVENT_SIGNAL_COUNT_GET();
     bool first_pass = true;
     #if defined(MICROPY_PY_SELECT_EVENT_SOURCE_PREPARE) && defined(MICROPY_PY_SELECT_EVENT_SOURCE_WAIT)
     bool wake_reliable = false;
@@ -984,9 +985,12 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
     #endif
     for (;;) {
         #if MICROPY_PY_SELECT_EVENT_SOURCE
+        // Read and refresh this invocation's own snapshot: a re-entrant poll inside a
+        // callback pumped below updates its own stack-local copy instead, so the raise it
+        // consumes is not hidden from this invocation's next pass.
         uint32_t seen = MICROPY_EVENT_SIGNAL_COUNT_GET();
-        bool signalled = first_pass || seen != poll_set->signal_seen;
-        poll_set->signal_seen = seen;
+        bool signalled = first_pass || seen != signal_seen;
+        signal_seen = seen;
         mp_uint_t n_ready = poll_set_poll_once(poll_set, rwx_num, signalled);
         first_pass = false;
         #else
@@ -1013,7 +1017,7 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
             continue;
         }
         mp_event_handle_nowait();
-        if (MICROPY_EVENT_SIGNAL_COUNT_GET() != poll_set->signal_seen) {
+        if (MICROPY_EVENT_SIGNAL_COUNT_GET() != signal_seen) {
             continue;
         }
         bool all_signalled = true;
