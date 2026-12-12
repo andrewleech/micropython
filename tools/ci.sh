@@ -885,6 +885,13 @@ function ci_unix_coverage_run_tests {
     MICROPY_TEST_TIMEOUT=60 ci_unix_run_tests_full_helper coverage
 }
 
+function ci_unix_coverage_generic_select_run_tests {
+    make -C ports/unix VARIANT=coverage BUILD=build-coverage-generic CFLAGS_EXTRA="-DMICROPY_UNIX_COVERAGE_GENERIC_SELECT=1"
+    MICROPY_MICROPYTHON="$PWD/ports/unix/build-coverage-generic/micropython" tests/run-tests.py tests/ports/unix/select_signal_generic.py tests/ports/unix/select_threadsafeflag.py tests/extmod/select_poll_basic.py tests/extmod/select_signal_reentrancy.py
+    make -C ports/unix VARIANT=coverage BUILD=build-coverage-generic-off CFLAGS_EXTRA="-DMICROPY_UNIX_COVERAGE_GENERIC_SELECT=1 -DMICROPY_PY_SELECT_EVENT_SOURCE=0"
+    MICROPY_MICROPYTHON="$PWD/ports/unix/build-coverage-generic-off/micropython" tests/run-tests.py tests/ports/unix/select_signal_generic_off.py
+}
+
 function ci_unix_coverage_run_mpy_merge_tests {
     mptop=$(pwd)
     outdir=$(mktemp -d)
