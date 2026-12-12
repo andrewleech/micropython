@@ -1,0 +1,17 @@
+spi poll in-flight 5 late 0 early 0
+i2c poll in-flight 5 late 0 early 0
+spi asyncio in-flight 5 late 0 early 0
+i2c asyncio in-flight 5 late 0 early 0
+spi poll 5000 missed 0
+i2c poll 5000 missed 0
+i2c nack poll 200 missed 0
+spi asyncio 5000 missed 0
+i2c asyncio 5000 missed 0
+i2c nack asyncio 200 missed 0
+spi shared 100 late 0 early 0
+i2c shared 100 late 0 early 0
+spi deadline wakes poll
+spi abort wakes poll
+i2c abort wakes poll
+spi poll after 100 missed 0
+i2c poll after 100 missed 0
