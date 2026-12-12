@@ -97,6 +97,29 @@
 #define MICROPY_PY_THREAD           (0)
 #endif
 
+// Set to 1 to enable event-source wake (select SOURCE_SIGNAL streams). MICROPY_INTERNAL_WFE
+// then waits with WFE and mp_hal_signal_event() raises SEV, which also closes the
+// check-then-sleep race. Needs generic select event-source support in extmod/modselect.c.
+#ifndef MICROPY_HW_ENABLE_EVENT_SOURCE
+#define MICROPY_HW_ENABLE_EVENT_SOURCE (0)
+#endif
+#define MICROPY_PY_SELECT_EVENT_SOURCE (MICROPY_HW_ENABLE_EVENT_SOURCE)
+
+#if MICROPY_HW_ENABLE_EVENT_SOURCE
+// Native ThreadSafeFlag operations, used from thread and interrupt context. The
+// Cortex-M0/M0+ compare-and-swap is not lock-free, so the guard rejects those targets.
+#if defined(__GCC_ATOMIC_POINTER_LOCK_FREE) && defined(__GCC_ATOMIC_INT_LOCK_FREE) \
+    && __GCC_ATOMIC_POINTER_LOCK_FREE == 2 && __GCC_ATOMIC_INT_LOCK_FREE == 2
+#define MICROPY_THREADSAFEFLAG_ATOMICS_AVAILABLE (1)
+#else
+#define MICROPY_THREADSAFEFLAG_ATOMICS_AVAILABLE (0)
+#endif
+#define MICROPY_THREADSAFEFLAG_ATOMIC_LOAD(ptr) __atomic_load_n((ptr), __ATOMIC_SEQ_CST)
+#define MICROPY_THREADSAFEFLAG_ATOMIC_STORE(ptr, value) __atomic_store_n((ptr), (value), __ATOMIC_SEQ_CST)
+#define MICROPY_THREADSAFEFLAG_ATOMIC_CAS(ptr, expected, value) \
+    __atomic_compare_exchange_n((ptr), (expected), (value), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+#endif
+
 // extended modules
 #define MICROPY_PY_OS_INCLUDEFILE   "ports/stm32/modos.c"
 #define MICROPY_PY_OS_DUPTERM       (3)
