@@ -1001,14 +1001,7 @@ static mp_uint_t poll_set_poll_until_ready_or_timeout(poll_set_t *poll_set, size
             return n_ready;
         }
         #if MICROPY_PY_SELECT_EVENT_SOURCE
-        bool has_signal = false;
-        for (mp_uint_t i = 0; i < poll_set->map.alloc; ++i) {
-            if (mp_map_slot_is_filled(&poll_set->map, i)) {
-                poll_obj_t *poll_obj = MP_OBJ_TO_PTR(poll_set->map.table[i].value);
-                has_signal |= (poll_obj->event_flags & MP_STREAM_EVENT_SOURCE_SIGNAL) != 0;
-            }
-        }
-        if (!has_signal) {
+        if (poll_set->map.used == 0) {
             if (has_timeout) {
                 mp_event_wait_ms(timeout - elapsed);
             } else {

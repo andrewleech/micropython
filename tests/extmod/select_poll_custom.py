@@ -77,6 +77,14 @@ poller.modify(s, select.POLLIN)
 x.poll_state = "delay_rd"
 print_poll_output(poller.poll())
 
+# A stream without a wake source must be checked again, with or without a timeout.
+poller.unregister(s)
+for timeout in (1000, None):
+    x.poll_state = "delay_rd"
+    print_poll_output(poller.poll(timeout))
+poller.register(s)
+poller.modify(s, select.POLLIN)
+
 # The custom object returns an error.
 x.poll_state = -1000
 try:
