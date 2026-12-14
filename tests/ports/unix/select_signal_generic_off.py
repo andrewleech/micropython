@@ -2,6 +2,13 @@ try:
     import io
     import select
 
+    extra_coverage
+    select.select
+except (ImportError, AttributeError, NameError):
+    print("SKIP")
+    raise SystemExit
+
+try:
     SelectSignalStream
 except NameError:
     pass
