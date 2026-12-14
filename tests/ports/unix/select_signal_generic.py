@@ -143,6 +143,23 @@ assert probe.wait_timeout() == 1
 assert u.count > 1
 p.unregister(u)
 
+
+class Delayed(Unsupported):
+    def ioctl(self, op, arg):
+        result = super().ioctl(op, arg)
+        if op == 3 and self.count >= 2:
+            return select.POLLIN
+        return result
+
+
+# Streams without a wake source can become ready between polling sweeps.
+for timeout in (1000, None):
+    u = Delayed()
+    p = select.poll()
+    p.register(u, select.POLLIN)
+    assert p.poll(timeout) == [(u, select.POLLIN)]
+    p.unregister(u)
+
 u = Unsupported()
 s = SelectSignalStream()
 p = select.poll()
