@@ -11,6 +11,7 @@
 # wake. In the nested trial the outer wake waits for the inner poll, so its late count is
 # reported only; that trial fails instead if the outer poll does not return within
 # LATE_US of an inner poll during which its IRQ landed.
+# requires: slice
 try:
     import asyncio
     import gc
