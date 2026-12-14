@@ -38,8 +38,10 @@ if cb_at and cb_at[0] < 400:
 else:
     print("callback FAIL:", cb_at)
 
-# The sleep must still complete its full duration.
-if 500 <= total < 2000:
+# The sleep must still complete its full duration. Allow one tick of slack on the
+# lower bound: ticks_ms() has 1 ms resolution, so a sleep measured across a tick
+# boundary can read one ms low even though it waited the full duration.
+if 499 <= total < 2000:
     print("duration ok")
 else:
     print("duration FAIL:", total)
@@ -63,7 +65,7 @@ time.sleep_ms(50)
 micropython.schedule(lambda _: None, None)
 time.sleep_ms(400)
 
-if slept and 200 <= slept[0] < 1000:
+if slept and 199 <= slept[0] < 1000:
     print("thread sleep ok")
 else:
     print("thread sleep FAIL:", slept)
