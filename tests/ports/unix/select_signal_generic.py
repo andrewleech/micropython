@@ -130,14 +130,17 @@ class Unsupported(io.IOBase):
         return -1
 
 
-# Unsupported-only sets use the original remaining-time wait, not a 1 ms sweep.
+# Unsupported-only sets use bounded sweeps until the timeout.
 u = Unsupported()
 probe = SelectSignalStream()
 p = select.poll()
 p.register(u, select.POLLIN)
 probe.watch_wait()
+start = time.ticks_ms()
 assert p.poll(100) == []
-assert 1 < probe.wait_timeout() <= 100
+assert time.ticks_diff(time.ticks_ms(), start) >= 100
+assert probe.wait_timeout() == 1
+assert u.count > 1
 p.unregister(u)
 
 u = Unsupported()
