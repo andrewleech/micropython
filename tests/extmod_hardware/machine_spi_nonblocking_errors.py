@@ -2,7 +2,7 @@
 # The target wiring fixture provides the loopback. Cases run with the bus idle
 # or with a transfer in flight, using machine.disable_irq() where a case needs a
 # context in which the driver cannot wait.
-# requires: target-wiring
+# requires: slice target-wiring
 
 try:
     import errno
@@ -39,7 +39,7 @@ except AttributeError:
     raise SystemExit
 except OSError as er:
     if er.errno != errno.EOPNOTSUPP:
-        raise
+        raise er
     spi.deinit()
     print("SKIP")
     raise SystemExit
@@ -82,7 +82,7 @@ def flushed():
         return True
     except OSError as er:
         if er.errno != errno.EAGAIN:
-            raise
+            raise er
         return False
 
 

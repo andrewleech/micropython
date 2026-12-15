@@ -94,9 +94,13 @@ typedef struct _machine_i2s_obj_t {
     DMA_HandleTypeDef hdma_rx;
     const dma_descr_t *dma_descr_tx;
     const dma_descr_t *dma_descr_rx;
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    bool dma_claimed;
+    #endif
 } machine_i2s_obj_t;
 
 static mp_obj_t machine_i2s_deinit(mp_obj_t self_in);
+static void mp_machine_i2s_deinit(machine_i2s_obj_t *self);
 
 // The frame map is used with the readinto() method to transform the audio sample data coming
 // from DMA memory (32-bit stereo) to the format specified
@@ -115,6 +119,18 @@ void machine_i2s_init0() {
         MP_STATE_PORT(machine_i2s_obj)[i] = NULL;
     }
 }
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+void machine_i2s_deinit_all(void) {
+    for (uint8_t i = 0; i < MICROPY_HW_MAX_I2S; i++) {
+        machine_i2s_obj_t *self = MP_STATE_PORT(machine_i2s_obj)[i];
+        if (self != NULL) {
+            mp_machine_i2s_deinit(self);
+            MP_STATE_PORT(machine_i2s_obj)[i] = NULL;
+        }
+    }
+}
+#endif
 
 static bool lookup_plli2s_config(int8_t bits, int32_t rate, uint16_t *plli2sn, uint16_t *plli2sr) {
     for (uint16_t i = 0; i < MP_ARRAY_SIZE(plli2s_config); i++) {
@@ -295,6 +311,17 @@ static bool i2s_init(machine_i2s_obj_t *self) {
         // have been created without setting a valid i2s instance number
         return false;
     }
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    const dma_descr_t *descr = self->mode == I2S_MODE_MASTER_RX ? self->dma_descr_rx : self->dma_descr_tx;
+    int dma_error = dma_claim_persistent(descr, false);
+    if (dma_error != 0) {
+        m_free(self->ring_buffer_storage);
+        self->ring_buffer_storage = NULL;
+        mp_raise_OSError(dma_error);
+    }
+    self->dma_claimed = true;
+    #endif
+
 
     // GPIO Pin initialization
     if (self->sck != MP_OBJ_TO_PTR(MP_OBJ_NULL)) {
@@ -443,6 +470,11 @@ void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s) {
 
 static void mp_machine_i2s_init_helper(machine_i2s_obj_t *self, mp_arg_val_t *args) {
     memset(&self->hi2s, 0, sizeof(self->hi2s));
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    self->dma_descr_tx = NULL;
+    self->dma_descr_rx = NULL;
+    self->dma_claimed = false;
+    #endif
 
     // are I2S pin assignments valid?
     const pin_af_obj_t *pin_af;
@@ -537,6 +569,9 @@ static void mp_machine_i2s_init_helper(machine_i2s_obj_t *self, mp_arg_val_t *ar
 
     // init the I2S bus
     if (!i2s_init(self)) {
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+        mp_machine_i2s_deinit(self);
+        #endif
         mp_raise_msg_varg(&mp_type_OSError, MP_ERROR_TEXT("I2S init failed"));
     }
 
@@ -556,6 +591,9 @@ static void mp_machine_i2s_init_helper(machine_i2s_obj_t *self, mp_arg_val_t *ar
     }
 
     if (status != HAL_OK) {
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+        mp_machine_i2s_deinit(self);
+        #endif
         mp_raise_msg_varg(&mp_type_OSError, MP_ERROR_TEXT("DMA init failed"));
     }
 }
@@ -594,8 +632,15 @@ static machine_i2s_obj_t *mp_machine_i2s_make_new_instance(mp_int_t i2s_id) {
 
 static void mp_machine_i2s_deinit(machine_i2s_obj_t *self) {
     if (self->ring_buffer_storage != NULL) {
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+        if (self->dma_claimed) {
+            HAL_I2S_DMAStop(&self->hi2s);
+            dma_deinit(self->mode == I2S_MODE_MASTER_RX ? self->dma_descr_rx : self->dma_descr_tx);
+        }
+        #else
         dma_deinit(self->dma_descr_tx);
         dma_deinit(self->dma_descr_rx);
+        #endif
         HAL_I2S_DeInit(&self->hi2s);
 
         if (self->hi2s.Instance == I2S1) {
@@ -607,6 +652,12 @@ static void mp_machine_i2s_deinit(machine_i2s_obj_t *self) {
             __SPI2_RELEASE_RESET();
             __SPI2_CLK_DISABLE();
         }
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+        if (self->dma_claimed) {
+            dma_release_persistent(self->mode == I2S_MODE_MASTER_RX ? self->dma_descr_rx : self->dma_descr_tx, false);
+            self->dma_claimed = false;
+        }
+        #endif
 
         m_free(self->ring_buffer_storage);
         self->ring_buffer_storage = NULL;

@@ -2,7 +2,7 @@
 # has a non-blocking transfer in flight or a capture pending.
 # MOSI must be connected to MISO by the target wiring fixture, and the loopback
 # SPI id must be an integer so that pyb.SPI can address the same bus.
-# requires: target-wiring
+# requires: slice target-wiring
 
 try:
     import errno
@@ -35,7 +35,7 @@ except AttributeError:
     raise SystemExit
 except OSError as er:
     if er.errno != errno.EOPNOTSUPP:
-        raise
+        raise er
     spi.deinit()
     print("SKIP")
     raise SystemExit
@@ -77,7 +77,7 @@ def flushed():
         return True
     except OSError as er:
         if er.errno != errno.EAGAIN:
-            raise
+            raise er
         return False
 
 

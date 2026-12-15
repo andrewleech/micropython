@@ -38,15 +38,21 @@ The UART instance will be created using:
 
 ### SPI tests
 
-SPI tests require one or more SPI instances.  They don't require any connections.
-The variables are:
+Standalone SPI tests require one or more SPI instances without connections.
+SPI loopback tests require MOSI connected to MISO. The variables are:
 
     spi_standalone_args_list: list[tuple]
+    spi_loopback_args: tuple
+    spi_loopback_kwargs: dict
 
 SPI instances will be created using:
 
     for spi_args in spi_standalone_args_list:
         machine.SPI(*spi_args)
+
+Loopback tests create the SPI instance using:
+
+    machine.SPI(*spi_loopback_args, **spi_loopback_kwargs)
 
 ### PWM tests
 

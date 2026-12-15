@@ -29,8 +29,16 @@
 #include <stdint.h>
 
 #include "py/obj.h"
+#include "py/runtime.h"
+#include "py/mperrno.h"
+#if MICROPY_PY_THREAD
+#include "py/mpthread.h"
+#endif
 #include "py/mphal.h"
 #include "systick.h"
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+#include "extmod/modmachine.h"
+#endif
 #include "dma.h"
 #include "irq.h"
 #include "mpu.h"
@@ -921,6 +929,25 @@ static const uint8_t dma_irqn[NSTREAM] = {
 static DMA_HandleTypeDef *dma_handle[NSTREAM] = {NULL};
 static uint8_t dma_last_sub_instance[NSTREAM];
 static volatile uint32_t dma_enable_mask = 0;
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+typedef enum {
+    DMA_CLAIM_NONE, DMA_CLAIM_PERSISTENT, DMA_CLAIM_TRANSIENT, DMA_CLAIM_LEGACY, DMA_CLAIM_RELEASING, DMA_CLAIM_FAULT,
+} dma_claim_kind_t;
+
+typedef struct {
+    const dma_descr_t *descr;
+    void *owner;
+    void *thread;
+    uint16_t exception;
+    uint8_t kind;
+    bool release_on_idle;
+    bool started;
+    bool paired;
+} dma_claim_t;
+
+static dma_claim_t dma_claims[NSTREAM];
+#endif
 #if MICROPY_HW_DMA_ENABLE_AUTO_TURN_OFF
 volatile dma_idle_count_t dma_idle;
 #endif
@@ -1518,8 +1545,399 @@ static void dma_disable_clock(dma_id_t dma_id) {
     #if MICROPY_HW_DMA_ENABLE_AUTO_TURN_OFF
     dma_tickle(dma_id);
     #endif
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
     dma_enable_mask &= ~(1 << dma_id);
+    MICROPY_END_ATOMIC_SECTION(irq_state);
 }
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+static bool dma_claim_enabled(const dma_descr_t *descr) {
+    #if defined(STM32F4) || defined(STM32F7) || defined(STM32H7)
+    return (descr->instance->CR & DMA_SxCR_EN) != 0;
+    #else
+    return (descr->instance->CCR & DMA_CCR_EN) != 0;
+    #endif
+}
+
+static bool dma_claim_idle(const dma_descr_t *descr) {
+    #if defined(STM32H5) || defined(STM32N6) || defined(STM32U5)
+    return !dma_claim_enabled(descr) && (descr->instance->CSR & DMA_CSR_IDLEF) != 0;
+    #else
+    return !dma_claim_enabled(descr);
+    #endif
+}
+
+static bool dma_persistent_idle(const dma_descr_t *descr) {
+    #if defined(STM32F0) || defined(STM32G0) || defined(STM32G4) || defined(STM32L0) \
+    || defined(STM32L1) || defined(STM32L4) || defined(STM32WB) || defined(STM32WL)
+    if (!(descr->instance->CCR & DMA_CCR_CIRC) && descr->instance->CNDTR == 0) {
+        return true;
+    }
+    #endif
+    return dma_claim_idle(descr);
+}
+
+static int dma_nb_channel_status(const dma_descr_t *descr, void *owner, bool poll) {
+    if (descr == NULL) {
+        return 0;
+    }
+    #if defined(STM32F7) && SDIO_NEEDS_EXCLUSIVE_DMA_ACCESS
+    if (descr->id == dma_id_11) {
+        return MP_EBUSY;
+    }
+    #endif
+    const dma_claim_t *claim = &dma_claims[descr->id];
+    if (claim->kind == DMA_CLAIM_FAULT) {
+        return MP_EIO;
+    }
+    if (claim->kind == DMA_CLAIM_TRANSIENT) {
+        return claim->owner == owner ? 0 : MP_EAGAIN;
+    }
+    if (claim->kind == DMA_CLAIM_LEGACY || claim->kind == DMA_CLAIM_RELEASING) {
+        return MP_EAGAIN;
+    }
+    if (claim->kind == DMA_CLAIM_PERSISTENT && claim->release_on_idle && claim->started
+        && dma_persistent_idle(claim->descr)) {
+        return poll ? 0 : MP_EAGAIN;
+    }
+    if (claim->kind != DMA_CLAIM_NONE) {
+        return MP_EBUSY;
+    }
+    return (dma_enable_mask & (1u << descr->id)) ? MP_EAGAIN : 0;
+}
+
+int dma_nb_poll(const dma_descr_t *tx, const dma_descr_t *rx, void *owner) {
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    int error = dma_nb_channel_status(tx, owner, true);
+    int rx_error = dma_nb_channel_status(rx, owner, true);
+    if (rx_error == MP_EIO || (rx_error == MP_EBUSY && error != MP_EIO) || !error) {
+        error = rx_error;
+    }
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+    return error;
+}
+
+int dma_nb_claim(const dma_descr_t *tx, const dma_descr_t *rx, void *owner) {
+    if (tx == NULL || (rx != NULL && tx->id == rx->id)) {
+        return MP_EBUSY;
+    }
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    int error = dma_nb_channel_status(tx, owner, false);
+    int rx_error = dma_nb_channel_status(rx, owner, false);
+    if (rx_error == MP_EIO || (rx_error == MP_EBUSY && error != MP_EIO) || !error) {
+        error = rx_error;
+    }
+    if (!error) {
+        dma_claim_t *claim = &dma_claims[tx->id];
+        claim->kind = DMA_CLAIM_TRANSIENT;
+        claim->descr = tx;
+        claim->owner = owner;
+        if (rx != NULL) {
+            claim = &dma_claims[rx->id];
+            claim->kind = DMA_CLAIM_TRANSIENT;
+            claim->descr = rx;
+            claim->owner = owner;
+        }
+    }
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+    return error;
+}
+
+void dma_nb_release(const dma_descr_t *tx, const dma_descr_t *rx, void *owner, bool fault) {
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    const dma_descr_t *descrs[2] = {tx, rx};
+    for (size_t i = 0; i < MP_ARRAY_SIZE(descrs); ++i) {
+        if (descrs[i] != NULL) {
+            dma_claim_t *claim = &dma_claims[descrs[i]->id];
+            if ((claim->kind == DMA_CLAIM_TRANSIENT || claim->kind == DMA_CLAIM_FAULT) && claim->owner == owner) {
+                claim->kind = fault ? DMA_CLAIM_FAULT : DMA_CLAIM_NONE;
+                if (!fault) {
+                    claim->descr = NULL;
+                    claim->owner = NULL;
+                }
+            }
+        }
+    }
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+}
+
+int dma_legacy_claim_pair(const dma_descr_t *tx, const dma_descr_t *rx, void *owner) {
+    if (tx != NULL && rx != NULL && tx->id == rx->id && tx != rx) {
+        return MP_EBUSY;
+    }
+    const dma_descr_t *descrs[2] = {tx, rx};
+    #if MICROPY_PY_THREAD
+    void *thread = mp_thread_get_state();
+    #else
+    void *thread = NULL;
+    #endif
+    uint32_t exception = __get_IPSR();
+    uint32_t deadline = mp_hal_ticks_ms() + 1000;
+    for (;;) {
+        void *nb_owner = NULL;
+        const dma_descr_t *idle_descr = NULL;
+        int error = 0;
+        mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+        for (size_t i = 0; i < MP_ARRAY_SIZE(descrs); ++i) {
+            const dma_descr_t *descr = descrs[i];
+            if (descr == NULL) {
+                continue;
+            }
+            dma_claim_t *claim = &dma_claims[descr->id];
+            if (claim->kind == DMA_CLAIM_FAULT) {
+                error = MP_EIO;
+                break;
+            }
+            if (claim->kind == DMA_CLAIM_TRANSIENT) {
+                nb_owner = claim->owner;
+                error = MP_EAGAIN;
+                break;
+            }
+            if (claim->kind == DMA_CLAIM_PERSISTENT && claim->descr == descr) {
+                continue;
+            }
+            if (claim->kind == DMA_CLAIM_PERSISTENT && claim->release_on_idle
+                && claim->started && dma_persistent_idle(claim->descr)) {
+                idle_descr = descr;
+                error = MP_EAGAIN;
+                break;
+            }
+            if (claim->kind == DMA_CLAIM_RELEASING && claim->descr == descr && owner == descr) {
+                continue;
+            }
+            if (claim->kind == DMA_CLAIM_LEGACY && claim->owner == owner && claim->descr == descr
+                && claim->thread == thread && claim->exception == exception) {
+                continue;
+            }
+            if (claim->kind != DMA_CLAIM_NONE) {
+                error = claim->kind == DMA_CLAIM_PERSISTENT ? MP_EBUSY : MP_EAGAIN;
+                break;
+            }
+        }
+        if (!error) {
+            for (size_t i = 0; i < MP_ARRAY_SIZE(descrs); ++i) {
+                const dma_descr_t *descr = descrs[i];
+                if (descr != NULL && dma_claims[descr->id].kind == DMA_CLAIM_NONE) {
+                    dma_claim_t *claim = &dma_claims[descr->id];
+                    claim->descr = descr;
+                    claim->owner = owner;
+                    claim->thread = thread;
+                    claim->exception = exception;
+                    claim->paired = tx != NULL && rx != NULL;
+                    claim->kind = DMA_CLAIM_LEGACY;
+                }
+            }
+        }
+        MICROPY_END_ATOMIC_SECTION(irq_state);
+        if (idle_descr != NULL) {
+            dma_nb_reap_idle(idle_descr);
+            continue;
+        }
+        if (error != MP_EAGAIN) {
+            return error;
+        }
+        if (__get_IPSR() != 0 || query_irq() == IRQ_STATE_DISABLED) {
+            return MP_EBUSY;
+        }
+        #if __CORTEX_M >= 0x03
+        if (__get_BASEPRI() != 0 || __get_FAULTMASK() != 0) {
+            return MP_EBUSY;
+        }
+        #endif
+        if (nb_owner != NULL) {
+            mp_obj_base_t *obj = nb_owner;
+            const mp_machine_spi_p_t *spi = MP_OBJ_TYPE_GET_SLOT(obj->type, protocol);
+            mp_machine_spi_nb_t *nb = spi->nb_get(obj);
+            if (nb->state == NB_ACTIVE || nb->state == NB_HW_DONE || nb->state == NB_HW_ERROR) {
+                uint32_t nb_deadline = nb->deadline_ms + 1000;
+                if ((int32_t)(nb_deadline - deadline) > 0) {
+                    deadline = nb_deadline;
+                }
+            }
+            int service_error = mp_machine_spi_nb_service(obj);
+            if (service_error != 0 && service_error != MP_EAGAIN) {
+                return service_error;
+            }
+        }
+        if ((int32_t)(mp_hal_ticks_ms() - deadline) >= 0) {
+            return MP_ETIMEDOUT;
+        }
+        mp_event_wait_ms(1);
+    }
+}
+
+void dma_legacy_release_pair(const dma_descr_t *tx, const dma_descr_t *rx, void *owner) {
+    const dma_descr_t *descrs[2] = {tx, rx};
+    #if MICROPY_PY_THREAD
+    void *thread = mp_thread_get_state();
+    #else
+    void *thread = NULL;
+    #endif
+    uint32_t exception = __get_IPSR();
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    for (size_t i = 0; i < MP_ARRAY_SIZE(descrs); ++i) {
+        const dma_descr_t *descr = descrs[i];
+        if (descr != NULL) {
+            dma_claim_t *claim = &dma_claims[descr->id];
+            if (claim->kind == DMA_CLAIM_LEGACY && claim->descr == descr && claim->owner == owner
+                && claim->thread == thread && claim->exception == exception) {
+                claim->kind = DMA_CLAIM_NONE;
+                claim->descr = NULL;
+                claim->owner = NULL;
+                claim->thread = NULL;
+            }
+        }
+    }
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+}
+
+void dma_legacy_fault_pair(const dma_descr_t *tx, const dma_descr_t *rx, void *owner) {
+    const dma_descr_t *descrs[2] = {tx, rx};
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    for (size_t i = 0; i < MP_ARRAY_SIZE(descrs); ++i) {
+        const dma_descr_t *descr = descrs[i];
+        if (descr != NULL) {
+            dma_claim_t *claim = &dma_claims[descr->id];
+            if (claim->kind == DMA_CLAIM_LEGACY && claim->descr == descr && claim->owner == owner) {
+                #if !defined(STM32F0)
+                HAL_NVIC_DisableIRQ(dma_irqn[descr->id]);
+                #endif
+                dma_handle[descr->id] = NULL;
+                claim->kind = DMA_CLAIM_FAULT;
+            }
+        }
+    }
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+}
+
+int dma_claim_persistent(const dma_descr_t *descr, bool release_on_idle) {
+    if (descr == NULL) {
+        return MP_EINVAL;
+    }
+    int error = dma_legacy_claim_pair(descr, NULL, (void *)descr);
+    if (error) {
+        return error;
+    }
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    dma_claim_t *claim = &dma_claims[descr->id];
+    if (claim->kind != DMA_CLAIM_LEGACY || claim->owner != descr) {
+        error = MP_EBUSY;
+    } else {
+        claim->release_on_idle = release_on_idle;
+        claim->started = false;
+        claim->kind = DMA_CLAIM_PERSISTENT;
+    }
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+    return error;
+}
+
+void dma_persistent_started(const dma_descr_t *descr) {
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    dma_claim_t *claim = &dma_claims[descr->id];
+    if (claim->kind == DMA_CLAIM_PERSISTENT && claim->descr == descr) {
+        claim->started = true;
+    }
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+}
+
+void dma_release_persistent(const dma_descr_t *descr, bool nohal) {
+    if (descr == NULL) {
+        return;
+    }
+    bool can_wait = __get_IPSR() == 0 && query_irq() != IRQ_STATE_DISABLED;
+    #if __CORTEX_M >= 0x03
+    can_wait = can_wait && __get_BASEPRI() == 0 && __get_FAULTMASK() == 0;
+    #endif
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    dma_claim_t *claim = &dma_claims[descr->id];
+    if (claim->kind != DMA_CLAIM_PERSISTENT || claim->descr != descr) {
+        MICROPY_END_ATOMIC_SECTION(irq_state);
+        return;
+    }
+    if (!can_wait) {
+        MICROPY_END_ATOMIC_SECTION(irq_state);
+        mp_raise_OSError(MP_EBUSY);
+    }
+    claim->kind = DMA_CLAIM_RELEASING;
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+
+    bool stopped = true;
+    if (nohal && dma_claim_enabled(descr)) {
+        #if defined(STM32H5) || defined(STM32U5)
+        descr->instance->CCR |= DMA_CCR_SUSP;
+        uint32_t start = mp_hal_ticks_ms();
+        while (!(descr->instance->CSR & DMA_CSR_SUSPF)) {
+            if (mp_hal_ticks_ms() - start >= 100) {
+                stopped = false;
+                break;
+            }
+        }
+        if (stopped) {
+            descr->instance->CCR |= DMA_CCR_RESET;
+        }
+        #elif defined(STM32F4) || defined(STM32F7) || defined(STM32H7)
+        descr->instance->CR &= ~DMA_SxCR_EN;
+        #else
+        descr->instance->CCR &= ~DMA_CCR_EN;
+        #endif
+        uint32_t start_wait = mp_hal_ticks_ms();
+        while (stopped && dma_claim_enabled(descr)) {
+            if (mp_hal_ticks_ms() - start_wait >= 100) {
+                stopped = false;
+            }
+        }
+    }
+    if (stopped && !dma_claim_enabled(descr)) {
+        #if !defined(STM32N6) && !defined(STM32WB) && !defined(STM32WL)
+        if (nohal) {
+            dma_nohal_deinit(descr);
+        }
+        #endif
+    } else {
+        stopped = false;
+    }
+
+    irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    claim->kind = stopped ? DMA_CLAIM_NONE : DMA_CLAIM_FAULT;
+    if (stopped) {
+        claim->descr = NULL;
+    }
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+    if (!stopped) {
+        mp_raise_OSError(MP_EIO);
+    }
+}
+
+void dma_nb_reap_idle(const dma_descr_t *descr) {
+    #if !defined(STM32N6) && !defined(STM32WB) && !defined(STM32WL)
+    if (descr == NULL) {
+        return;
+    }
+    mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    dma_claim_t *claim = &dma_claims[descr->id];
+    const dma_descr_t *persistent = NULL;
+    if (claim->kind == DMA_CLAIM_PERSISTENT && claim->release_on_idle && claim->started
+        && dma_persistent_idle(claim->descr)) {
+        persistent = claim->descr;
+        claim->kind = DMA_CLAIM_RELEASING;
+    }
+    MICROPY_END_ATOMIC_SECTION(irq_state);
+    if (persistent != NULL) {
+        dma_nohal_deinit(persistent);
+        irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+        if (dma_claim_enabled(persistent)) {
+            claim->kind = DMA_CLAIM_FAULT;
+        } else {
+            claim->kind = DMA_CLAIM_NONE;
+            claim->descr = NULL;
+        }
+        MICROPY_END_ATOMIC_SECTION(irq_state);
+    }
+    #else
+    (void)descr;
+    #endif
+}
+#endif
 
 void dma_init_handle(DMA_HandleTypeDef *dma, const dma_descr_t *dma_descr, uint32_t dir, void *data) {
     // initialise parameters
@@ -1550,7 +1968,7 @@ void dma_init_handle(DMA_HandleTypeDef *dma, const dma_descr_t *dma_descr, uint3
     dma->Parent = data;
 }
 
-void dma_init(DMA_HandleTypeDef *dma, const dma_descr_t *dma_descr, uint32_t dir, void *data) {
+static bool dma_init_impl(DMA_HandleTypeDef *dma, const dma_descr_t *dma_descr, uint32_t dir, void *data, bool checked, bool halfword) {
     // Some drivers allocate the DMA_HandleTypeDef from the stack
     // (i.e. dac, i2c, spi) and for those cases we need to clear the
     // structure so we don't get random values from the stack)
@@ -1560,18 +1978,40 @@ void dma_init(DMA_HandleTypeDef *dma, const dma_descr_t *dma_descr, uint32_t dir
         dma_id_t dma_id = dma_descr->id;
 
         dma_init_handle(dma, dma_descr, dir, data);
+        if (halfword) {
+            #if defined(STM32H5) || defined(STM32N6) || defined(STM32U5)
+            dma->Init.SrcDataWidth = DMA_SRC_DATAWIDTH_HALFWORD;
+            dma->Init.DestDataWidth = DMA_DEST_DATAWIDTH_HALFWORD;
+            #else
+            dma->Init.PeriphDataAlignment = DMA_PDATAALIGN_HALFWORD;
+            dma->Init.MemDataAlignment = DMA_MDATAALIGN_HALFWORD;
+            #endif
+        }
         // set global pointer for IRQ handler
         dma_handle[dma_id] = dma;
 
         dma_enable_clock(dma_id);
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+        if (checked && dma_claim_enabled(dma_descr) && dma_nb_stop(dma_descr) != 0) {
+            return false;
+        }
+        #else
+        (void)checked;
+        #endif
 
         #if defined(STM32G0) || defined(STM32G4) || defined(STM32H5) || defined(STM32H7) || defined(STM32L0) || defined(STM32L1) || defined(STM32L4) || defined(STM32N6) || defined(STM32U5) || defined(STM32WB) || defined(STM32WL)
         // Always reset and configure the H7 and G0/G4/H7/L0/L4/WB/WL DMA peripheral
         // (dma->State is set to HAL_DMA_STATE_RESET by memset above)
         // TODO: understand how L0/L4 DMA works so this is not needed
-        HAL_DMA_DeInit(dma);
+        HAL_StatusTypeDef deinit_status = HAL_DMA_DeInit(dma);
+        if (checked && deinit_status != HAL_OK) {
+            return false;
+        }
         dma->Parent = data; // HAL_DMA_DeInit may clear Parent, so set it again
-        HAL_DMA_Init(dma);
+        HAL_StatusTypeDef init_status = HAL_DMA_Init(dma);
+        if (checked && init_status != HAL_OK) {
+            return false;
+        }
 
         #if defined(STM32N6)
         // Configure security attributes.
@@ -1596,8 +2036,16 @@ void dma_init(DMA_HandleTypeDef *dma, const dma_descr_t *dma_descr, uint32_t dir
 
             // reset and configure DMA peripheral
             // (dma->State is set to HAL_DMA_STATE_RESET by memset above)
-            HAL_DMA_DeInit(dma);
-            HAL_DMA_Init(dma);
+            HAL_StatusTypeDef deinit_status = HAL_DMA_DeInit(dma);
+            if (checked && deinit_status != HAL_OK) {
+                dma_last_sub_instance[dma_id] = DMA_INVALID_CHANNEL;
+                return false;
+            }
+            HAL_StatusTypeDef init_status = HAL_DMA_Init(dma);
+            if (checked && init_status != HAL_OK) {
+                dma_last_sub_instance[dma_id] = DMA_INVALID_CHANNEL;
+                return false;
+            }
             NVIC_SetPriority(IRQn_NONNEG(dma_irqn[dma_id]), IRQ_PRI_DMA);
             #if defined(STM32F0)
             if (dma->Instance < DMA2_Channel1) {
@@ -1628,9 +2076,40 @@ void dma_init(DMA_HandleTypeDef *dma, const dma_descr_t *dma_descr, uint32_t dir
 
         HAL_NVIC_EnableIRQ(dma_irqn[dma_id]);
     }
+    return dma_descr != NULL;
 }
 
-void dma_deinit(const dma_descr_t *dma_descr) {
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+int dma_init_try(DMA_HandleTypeDef *dma, const dma_descr_t *descr, uint32_t dir, void *data) {
+    int error = dma_legacy_claim_pair(descr, NULL, data);
+    if (error) {
+        return error;
+    }
+    dma_init_impl(dma, descr, dir, data, false, false);
+    return 0;
+}
+#endif
+
+void dma_init(DMA_HandleTypeDef *dma, const dma_descr_t *dma_descr, uint32_t dir, void *data) {
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    int error = dma_init_try(dma, dma_descr, dir, data);
+    if (error) {
+        mp_raise_OSError(error);
+    }
+    #else
+    dma_init_impl(dma, dma_descr, dir, data, false, false);
+    #endif
+}
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+int dma_nb_init(DMA_HandleTypeDef *dma, const dma_descr_t *descr, uint32_t dir, void *data, bool halfword) {
+    dma_invalidate_channel(descr);
+    return dma_init_impl(dma, descr, dir, data, true, halfword) && dma->State == HAL_DMA_STATE_READY ? 0 : MP_EIO;
+}
+#endif
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+static void dma_deinit_impl(const dma_descr_t *dma_descr) {
     if (dma_descr != NULL) {
         #if !defined(STM32F0)
         HAL_NVIC_DisableIRQ(dma_irqn[dma_descr->id]);
@@ -1640,6 +2119,95 @@ void dma_deinit(const dma_descr_t *dma_descr) {
         dma_disable_clock(dma_descr->id);
     }
 }
+
+#else
+void dma_deinit(const dma_descr_t *dma_descr) {
+    if (dma_descr != NULL) {
+        #if !defined(STM32F0)
+        HAL_NVIC_DisableIRQ(dma_irqn[dma_descr->id]);
+        #endif
+        dma_handle[dma_descr->id] = NULL;
+        dma_disable_clock(dma_descr->id);
+    }
+}
+#endif
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+void dma_deinit(const dma_descr_t *descr) {
+    if (descr != NULL) {
+        #if defined(STM32F7) && SDIO_NEEDS_EXCLUSIVE_DMA_ACCESS
+        if (descr == &dma_SDIO_0) {
+            dma_deinit_impl(descr);
+            return;
+        }
+        #endif
+        mp_uint_t irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+        dma_claim_t *claim = &dma_claims[descr->id];
+        void *owner = claim->kind == DMA_CLAIM_LEGACY && claim->descr == descr ? claim->owner : (void *)descr;
+        MICROPY_END_ATOMIC_SECTION(irq_state);
+        int error = dma_legacy_claim_pair(descr, NULL, owner);
+        if (error) {
+            mp_raise_OSError(error);
+        }
+        dma_deinit_impl(descr);
+        irq_state = MICROPY_BEGIN_ATOMIC_SECTION();
+        bool release = claim->kind == DMA_CLAIM_LEGACY && claim->descr == descr && !claim->paired;
+        MICROPY_END_ATOMIC_SECTION(irq_state);
+        if (release) {
+            dma_legacy_release_pair(descr, NULL, owner);
+        }
+        return;
+    }
+    dma_deinit_impl(descr);
+}
+#endif
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+void dma_nb_deinit(const dma_descr_t *descr) {
+    dma_deinit_impl(descr);
+}
+
+void dma_nb_mask_irq(const dma_descr_t *descr) {
+    if (descr != NULL) {
+        #if !defined(STM32F0)
+        HAL_NVIC_DisableIRQ(dma_irqn[descr->id]);
+        #else
+        CLEAR_BIT(descr->instance->CCR, DMA_CCR_TCIE | DMA_CCR_HTIE | DMA_CCR_TEIE);
+        #endif
+    }
+}
+
+int dma_nb_stop(const dma_descr_t *descr) {
+    if (descr == NULL) {
+        return 0;
+    }
+    uint32_t remaining = MAX(SystemCoreClock / 1000, 10000);
+    #if defined(STM32H5) || defined(STM32N6) || defined(STM32U5)
+    if (dma_claim_enabled(descr)) {
+        descr->instance->CCR |= DMA_CCR_SUSP;
+        while (!(descr->instance->CSR & DMA_CSR_SUSPF)) {
+            if (dma_claim_idle(descr)) {
+                return 0;
+            }
+            if (--remaining == 0) {
+                return MP_EIO;
+            }
+        }
+        descr->instance->CCR |= DMA_CCR_RESET;
+    }
+    #elif defined(STM32F4) || defined(STM32F7) || defined(STM32H7)
+    descr->instance->CR &= ~DMA_SxCR_EN;
+    #else
+    descr->instance->CCR &= ~DMA_CCR_EN;
+    #endif
+    while (!dma_claim_idle(descr)) {
+        if (--remaining == 0) {
+            return MP_EIO;
+        }
+    }
+    return 0;
+}
+#endif
 
 void dma_invalidate_channel(const dma_descr_t *dma_descr) {
     if (dma_descr != NULL) {
@@ -1706,9 +2274,26 @@ static void dma_idle_handler(uint32_t tick) {
 }
 #endif
 
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING && !defined(STM32N6) && !defined(STM32WB) && !defined(STM32WL)
+static void dma_nohal_claim(const dma_descr_t *descr) {
+    #if defined(STM32F7) && SDIO_NEEDS_EXCLUSIVE_DMA_ACCESS
+    if (descr == &dma_SDIO_0) {
+        return;
+    }
+    #endif
+    int error = dma_legacy_claim_pair(descr, NULL, (void *)descr);
+    if (error) {
+        mp_raise_OSError(error);
+    }
+}
+#else
+#define dma_nohal_claim(descr) ((void)0)
+#endif
+
 #if defined(STM32F0) || defined(STM32G0) || defined(STM32G4) || defined(STM32L0) || defined(STM32L1) || defined(STM32L4)
 
 void dma_nohal_init(const dma_descr_t *descr, uint32_t config) {
+    dma_nohal_claim(descr);
     DMA_Channel_TypeDef *dma = descr->instance;
 
     // Enable the DMA peripheral
@@ -1742,6 +2327,7 @@ void dma_nohal_init(const dma_descr_t *descr, uint32_t config) {
 }
 
 void dma_nohal_deinit(const dma_descr_t *descr) {
+    dma_nohal_claim(descr);
     DMA_Channel_TypeDef *dma = descr->instance;
     dma->CCR &= ~DMA_CCR_EN;
     dma->CCR = 0;
@@ -1773,6 +2359,7 @@ typedef struct _dma_ll_full_t {
 __ALIGNED(32) static __IO dma_ll_full_t lli1;
 
 void dma_nohal_init(const dma_descr_t *descr, uint32_t config) {
+    dma_nohal_claim(descr);
     DMA_Channel_TypeDef *dma = descr->instance;
     const DMA_InitTypeDef *init = descr->init;
 
@@ -1826,6 +2413,7 @@ void dma_nohal_init(const dma_descr_t *descr, uint32_t config) {
 }
 
 void dma_nohal_deinit(const dma_descr_t *descr) {
+    dma_nohal_claim(descr);
     DMA_Channel_TypeDef *dma = descr->instance;
 
     if ((dma->CCR & DMA_CCR_EN) == DMA_CCR_EN) {
@@ -1863,6 +2451,7 @@ void dma_nohal_start(const dma_descr_t *descr, uint32_t src_addr, uint32_t dst_a
 #else
 
 void dma_nohal_init(const dma_descr_t *descr, uint32_t config) {
+    dma_nohal_claim(descr);
     DMA_Stream_TypeDef *dma = descr->instance;
 
     // Enable the DMA peripheral
@@ -1918,6 +2507,7 @@ void dma_nohal_init(const dma_descr_t *descr, uint32_t config) {
 }
 
 void dma_nohal_deinit(const dma_descr_t *descr) {
+    dma_nohal_claim(descr);
     DMA_Stream_TypeDef *dma = descr->instance;
     dma->CR &= ~DMA_SxCR_EN;
     uint32_t t0 = mp_hal_ticks_ms();

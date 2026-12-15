@@ -75,4 +75,18 @@ void spi_transfer(const spi_t *self, size_t len, const uint8_t *src, uint8_t *de
 void spi_print(const mp_print_t *print, const spi_t *spi_obj, bool legacy);
 const spi_t *spi_from_mp_obj(mp_obj_t o);
 
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+uint32_t spi_get_baudrate(const spi_t *spi_obj);
+void spi_system_user_reserve(mp_obj_t id);
+void spi_system_user_commit(mp_obj_t id);
+void spi_system_user_cancel(mp_obj_t id);
+void spi_bind_system_user(const spi_t *spi);
+int spi_nb_quiesce(const spi_t *spi, uint32_t timeout_ms);
+int spi_nb_legacy_enter(const spi_t *spi, uint32_t timeout_ms);
+void spi_nb_legacy_leave(const spi_t *spi);
+int spi_nb_reconfigure(const spi_t *spi);
+int spi_nb_shutdown(const spi_t *spi);
+void spi_nb_abort_all(void);
+#endif
+
 #endif // MICROPY_INCLUDED_STM32_SPI_H
