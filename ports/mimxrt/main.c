@@ -195,6 +195,9 @@ int main(void) {
         #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && defined(DMA_REQ_SRC_RX) && defined(DMA_REQ_SRC_TX)
         machine_spi_deinit_all();
         #endif
+        #if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+        mp_machine_i2c_nb_soft_reset();
+        #endif
         #if MICROPY_PY_MACHINE_CAN
         machine_can_deinit_all();
         #endif
