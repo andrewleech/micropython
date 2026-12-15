@@ -11,6 +11,7 @@ _attrs = {
     "gather": "funcs",
     "Event": "event",
     "ThreadSafeFlag": "event",
+    "PinEvent": "event",
     "Lock": "lock",
     "Queue": "queue",
     "QueueEmpty": "queue",

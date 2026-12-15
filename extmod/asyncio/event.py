@@ -84,3 +84,27 @@ except ImportError:
 
     except ImportError:
         pass
+
+
+class PinEvent:
+    def __init__(self, pin, trigger=3, /):
+        from machine import PinEvent as NativePinEvent
+
+        self._event = NativePinEvent(pin, trigger)
+        self._waiting = False
+
+    async def wait_edge(self, /):
+        if self._waiting:
+            raise RuntimeError("PinEvent already has a waiter")
+        self._waiting = True
+        try:
+            value = self._event.take()
+            while value is None:
+                yield core._io_queue.queue_read(self._event)
+                value = self._event.take()
+            return value
+        finally:
+            self._waiting = False
+
+    def deinit(self, /):
+        self._event.deinit()

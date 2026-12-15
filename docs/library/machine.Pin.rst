@@ -39,6 +39,61 @@ Usage Model::
     # configure an irq callback
     p0.irq(lambda p:print(p))
 
+Waiting for edges with asyncio
+------------------------------
+
+An IRQ callback can wake one task with an ``asyncio.ThreadSafeFlag``.  The
+callback and flag must stay alive until the IRQ is removed::
+
+    import asyncio
+    from machine import Pin
+
+    pin = Pin("X1", Pin.IN, Pin.PULL_UP)
+    flag = asyncio.ThreadSafeFlag()
+    pin.irq(lambda p: flag.set(), trigger=Pin.IRQ_FALLING)
+
+    async def wait_for_edges():
+        while True:
+            await flag.wait()
+            print(pin.value())
+
+    # Remove the handler with pin.irq(handler=None) when finished.
+
+The flag coalesces edges and supports one waiter.  The value above is sampled
+by the task, not necessarily at the edge.  A soft IRQ callback runs later and
+can itself be delayed or dropped if the scheduler queue is full.  Hard IRQ
+support and the default callback context depend on the port.  Use a separate
+task and an ``asyncio.Event`` to broadcast to multiple tasks.  For pulse
+counting use a hardware counter where available; neither this flag nor a
+Python integer increment guarantees lossless counting.
+
+Some mimxrt builds provide the experimental ``asyncio.PinEvent(pin, trigger)``
+and ``machine.PinEvent(pin, trigger)`` types, enabled at build time by
+``MICROPY_PY_MACHINE_PIN_EVENT=1`` and ``MICROPY_HW_ENABLE_EVENT_SOURCE=1``.
+Configure the pin as an input before construction.  The trigger is
+``Pin.IRQ_RISING``, ``Pin.IRQ_FALLING``, or their bitwise OR (the default).
+The object takes exclusive ownership of the pin IRQ and rejects an existing
+handler; attempts to replace its IRQ fail until it is deinitialised.
+Do not reconfigure the pin or its peripheral while the object owns it.
+
+``await event.wait_edge()`` returns the latest sampled level, 0 or 1, and
+clears the pending event.  Only one task may wait at a time.  Cancelling a wait
+leaves a pending edge available to the next wait.  Multiple IRQs before
+consumption coalesce.  The sample is taken in the GPIO ISR, not in a scheduled
+soft callback: a short pulse or delayed IRQ can produce a different level
+from the soft-callback pattern.  Neither implementation counts physical edges.
+Call ``event.deinit()`` to release the IRQ; it wakes a waiting task, which
+raises ``OSError``.  An active object is rooted until deinitialisation or soft
+reset, so dropping the Python reference alone does not release the IRQ.
+
+The underlying ``machine.PinEvent`` is a nonblocking stream for
+``select.poll``.  ``take()`` returns the sampled level or ``None`` when no
+event is pending; ``read(1)`` returns a byte containing 0 or 1, or ``None``
+when empty.  Both consume the pending event; poll only observes it.  Do not
+mix consumers or pollers with the asyncio wrapper.  Poll registrations keep a
+shared wake callback armed until the object is collected, including after
+unregister.  Event-source same-poller reentry is not supported.
+
 Constructors
 ------------
 
