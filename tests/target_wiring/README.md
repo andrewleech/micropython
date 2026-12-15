@@ -54,6 +54,9 @@ Loopback tests create the SPI instance using:
 
     machine.SPI(*spi_loopback_args, **spi_loopback_kwargs)
 
+For SEEED_ARCH_MIX, connect J4_14 (SPI0 MOSI, LPSPI3 SDO) to J4_13
+(SPI0 MISO, LPSPI3 SDI).
+
 ### PWM tests
 
 PWM tests require a PWM output to be connected in loopback mode to another GPIO pin
