@@ -57,6 +57,19 @@ Loopback tests create the SPI instance using:
 For SEEED_ARCH_MIX, connect J4_14 (SPI0 MOSI, LPSPI3 SDO) to J4_13
 (SPI0 MISO, LPSPI3 SDI).
 
+### Non-blocking I2C tests
+
+Connect a hardware I2C controller to a second bus that supports `machine.I2CTarget`.
+The target uses a 256-byte memory buffer. The wiring variables are:
+
+    i2c_nonblocking_controller_args: tuple
+    i2c_nonblocking_controller_kwargs: dict
+    i2c_nonblocking_target_args: tuple
+    i2c_nonblocking_target_kwargs: dict
+    i2c_nonblocking_pins: tuple
+
+The last tuple contains the controller SCL and SDA pins for bus recovery.
+
 ### PWM tests
 
 PWM tests require a PWM output to be connected in loopback mode to another GPIO pin
