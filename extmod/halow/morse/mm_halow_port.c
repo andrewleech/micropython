@@ -38,7 +38,11 @@
 #include <sys/time.h>
 
 #include "py/runtime.h"
+#include "py/mperrno.h"
 #include "extmod/modmachine.h"
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING && defined(STM32_HAL_H)
+#include "spi.h"
+#endif
 
 #include "mm_halow.h"
 
@@ -61,8 +65,31 @@ void mm_halow_port_spi_init(void) {
         MP_OBJ_NEW_QSTR(MP_QSTR_polarity), MP_OBJ_NEW_SMALL_INT(0),
         MP_OBJ_NEW_QSTR(MP_QSTR_phase), MP_OBJ_NEW_SMALL_INT(0),
     };
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && defined(STM32_HAL_H)
+    spi_system_user_reserve(args[0]);
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        MP_STATE_PORT(mm_halow_spi) =
+            MP_OBJ_TYPE_GET_SLOT(&machine_spi_type, make_new)((mp_obj_t)&machine_spi_type, 2, 2, args);
+        nlr_pop();
+        spi_system_user_commit(args[0]);
+    } else {
+        spi_system_user_cancel(args[0]);
+        nlr_jump(nlr.ret_val);
+    }
+    #else
+    // Ports adding non-blocking hardware SPI must reserve it before construction.
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    if (((const mp_machine_spi_p_t *)MP_OBJ_TYPE_GET_SLOT(&machine_spi_type, protocol))->nb_start != NULL) {
+        mp_raise_OSError(MP_EOPNOTSUPP);
+    }
+    #endif
     MP_STATE_PORT(mm_halow_spi) =
         MP_OBJ_TYPE_GET_SLOT(&machine_spi_type, make_new)((mp_obj_t)&machine_spi_type, 2, 2, args);
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    mp_machine_spi_bind_system_user(MP_OBJ_TO_PTR(MP_STATE_PORT(mm_halow_spi)));
+    #endif
+    #endif
 }
 
 void mm_halow_port_spi_deinit(void) {
