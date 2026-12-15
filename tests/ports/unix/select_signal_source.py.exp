@@ -1,0 +1,18 @@
+lifecycle ok
+shared arm count ok
+pending ready ok
+full timeout ok
+cross thread wake ok
+unregister leaves sibling set ok
+mixed set ok
+probe MemoryError propagated
+probe KeyboardInterrupt propagated
+probe unsupported exception ignored
+bare entry forces sweep ok
+hybrid cross thread wake ok
+signalled survives a drained token ok
+fd wake without ready ok
+fd wake with ready ok
+poll dynamic direction ok
+ipoll dynamic direction ok
+worker thread wake ok

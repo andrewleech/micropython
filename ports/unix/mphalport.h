@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <stdbool.h>
+#include <sys/time.h>
 
 #ifndef CHAR_CTRL_C
 #define CHAR_CTRL_C (3)
@@ -37,16 +38,35 @@
 #define MICROPY_END_ATOMIC_SECTION(x) (void)x; mp_thread_unix_end_atomic_section()
 #endif
 
-// In lieu of a WFI(), slow down polling from being a tight loop.
-//
-// Note that we don't delay for the full TIMEOUT_MS, as execution
-// can't be woken from the delay.
+#if MICROPY_UNIX_COVERAGE_GENERIC_SELECT && MICROPY_PY_SELECT_EVENT_SOURCE
+void mp_coverage_select_record_wait(unsigned long timeout);
+#define MP_COVERAGE_SELECT_RECORD_WAIT(timeout) mp_coverage_select_record_wait(timeout)
+#else
+#define MP_COVERAGE_SELECT_RECORD_WAIT(timeout) (void)0
+#endif
+
+// Block until the timeout expires or the wake event is raised.
 #define MICROPY_INTERNAL_WFE(TIMEOUT_MS) \
     do { \
+        MP_COVERAGE_SELECT_RECORD_WAIT(TIMEOUT_MS); \
         MP_THREAD_GIL_EXIT(); \
-        mp_hal_delay_us(500); \
+        mp_hal_wake_event_wait_ms(TIMEOUT_MS); \
         MP_THREAD_GIL_ENTER(); \
     } while (0)
+
+#if MICROPY_HAL_HAS_WAKE_OBJ
+// Returns this thread's claimed wake object, if any, for another thread to claim.
+// Called from mp_thread_finish(); never from a wait, since a wake object is held for a
+// thread's whole lifetime rather than borrowed per wait.
+void mp_hal_wake_obj_release_this_thread(void);
+
+#if defined(MICROPY_UNIX_COVERAGE)
+// Test hook: while set, this port reports that it cannot create a wake primitive, so the
+// degraded claim is reachable without exhausting the process's real descriptors. Declared
+// here rather than as a local extern in coverage.c so both sides are type-checked.
+extern bool mp_hal_wake_obj_force_open_failure;
+#endif
+#endif
 
 // The port provides `mp_hal_stdio_mode_raw()` and `mp_hal_stdio_mode_orig()`.
 #define MICROPY_HAL_HAS_STDIO_MODE_SWITCH (1)
@@ -113,6 +133,28 @@ static inline void mp_hal_delay_us(mp_uint_t us) {
       { mp_raise_OSError(error_val); } }
 
 void mp_hal_get_random(size_t n, uint8_t *buf);
+
+// The wake event ends a blocking wait when something needs attention.  It
+// latches, so a raise between waits isn't lost.
+void mp_hal_wake_event_init(void);
+void mp_hal_wake_event_deinit(void);
+
+// Raises it, from any thread or from a signal handler.  Defining the name
+// replaces the no-op fallback in py/mphal.h.
+#define mp_hal_signal_event mp_hal_signal_event
+void mp_hal_signal_event(void);
+
+// Wait for the wake event or the timeout, whichever is first; may return early
+// regardless.  MP_HAL_WAKE_EVENT_FOREVER waits with no timeout at all.
+#define MP_HAL_WAKE_EVENT_FOREVER ((mp_uint_t)-1)
+void mp_hal_wake_event_wait_ms(mp_uint_t timeout_ms);
+
+// As above with a timeval, for sub-millisecond resolution; NULL waits with no
+// timeout.  Returns 0 on timeout, or -1 with errno EINTR if cut short.
+int mp_hal_wake_event_wait_tv(struct timeval *tv);
+
+// mp_hal_wake_event_fd() and mp_hal_wake_event_drain() are declared in py/mphal.h, behind
+// MICROPY_HAL_WAKE_EVENT_HAS_POSIX_FD, because extmod/modselect.c calls them.
 
 #if MICROPY_PY_BLUETOOTH
 enum {

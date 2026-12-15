@@ -774,12 +774,6 @@ typedef uint64_t mp_uint_t;
 #define MICROPY_VM_HOOK_RETURN
 #endif
 
-// Hook for mp_sched_schedule when a function gets scheduled on sched_queue
-// (this macro executes within an atomic section)
-#ifndef MICROPY_SCHED_HOOK_SCHEDULED
-#define MICROPY_SCHED_HOOK_SCHEDULED
-#endif
-
 // Whether to include the garbage collector
 #ifndef MICROPY_ENABLE_GC
 #define MICROPY_ENABLE_GC (0)
@@ -1922,6 +1916,13 @@ typedef time_t mp_timestamp_t;
 #define MICROPY_PY_SELECT_SELECT (MICROPY_CONFIG_ROM_LEVEL_AT_LEAST_EXTRA_FEATURES)
 #endif
 
+// Whether streams can declare their wake source(s) to the "select" module via
+// MP_STREAM_SET_EVENT_SOURCE, instead of being treated as fd-backed-and-
+// authoritative or period-swept.
+#ifndef MICROPY_PY_SELECT_EVENT_SOURCE
+#define MICROPY_PY_SELECT_EVENT_SOURCE (0)
+#endif
+
 // Whether to provide the "time" module
 #ifndef MICROPY_PY_TIME
 #define MICROPY_PY_TIME (MICROPY_CONFIG_ROM_LEVEL_AT_LEAST_BASIC_FEATURES)
@@ -1982,6 +1983,18 @@ typedef time_t mp_timestamp_t;
 
 #ifndef MICROPY_PY_ASYNCIO_TASK_QUEUE_PUSH_CALLBACK
 #define MICROPY_PY_ASYNCIO_TASK_QUEUE_PUSH_CALLBACK (0)
+#endif
+
+// Whether _asyncio provides a native ThreadSafeFlag base class that declares its wake
+// source to the "select" module (MP_STREAM_SET_EVENT_SOURCE), so a set() from another
+// thread or an IRQ ends a blocked poll() directly instead of waiting for the next
+// period-capped sweep. The native implementation requires lock-free port atomics;
+// otherwise the pure-Python fallback in extmod/asyncio/event.py is used.
+#ifndef MICROPY_THREADSAFEFLAG_ATOMICS_AVAILABLE
+#define MICROPY_THREADSAFEFLAG_ATOMICS_AVAILABLE (0)
+#endif
+#ifndef MICROPY_PY_ASYNCIO_THREADSAFEFLAG
+#define MICROPY_PY_ASYNCIO_THREADSAFEFLAG (MICROPY_PY_SELECT_EVENT_SOURCE && MICROPY_THREADSAFEFLAG_ATOMICS_AVAILABLE)
 #endif
 
 #ifndef MICROPY_PY_UCTYPES
