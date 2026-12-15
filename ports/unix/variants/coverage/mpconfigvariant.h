@@ -63,6 +63,8 @@ void mp_coverage_select_wait(long timeout);
 #define MICROPY_VFS_ROM_IOCTL          (1)
 #define MICROPY_PY_CRYPTOLIB_CTR       (1)
 #define MICROPY_PY_ASYNCIO_PRIORITY    (1)
+#define MICROPY_PY_ASYNCIO_PROFILE     (1)
+#define MICROPY_PY_SELECT_PROFILE      (1)
 #define MICROPY_SCHEDULER_STATIC_NODES (1)
 #define MICROPY_PY_MACHINE_SPI_NONBLOCKING (1)
 #define MICROPY_HW_MAX_SPI             (16)

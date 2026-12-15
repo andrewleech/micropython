@@ -103,3 +103,41 @@ Methods
       :class: attention
 
       This function is a MicroPython extension.
+
+.. method:: poll.profile(enable)
+
+   Enable or disable profiling for this poll object.  Profiling is initially
+   disabled; changing it does not clear the accumulated counters.
+
+   This MicroPython extension is available only when built with
+   ``MICROPY_PY_SELECT_PROFILE`` enabled, which is disabled by default.
+   Profiling adds runtime and memory overhead and can affect the timings.
+
+.. method:: poll.profile_stats(reset=False)
+
+   Return a dictionary of profiling counters for this poll object.  If *reset*
+   is true, clear the counters after taking the snapshot, without changing
+   whether profiling is enabled.  The keys are:
+
+   * ``sweep_count``, ``sweep_us``: number and elapsed microseconds of
+     readiness sweeps.
+   * ``wait_count``, ``wait_us``: number and elapsed microseconds of
+     underlying waits.
+   * ``pending_count``, ``pending_us``: number and elapsed microseconds of
+     pending callback dispatches; nested dispatch is included in the outer
+     dispatch.
+   * ``loop_count``: number of polling loop iterations.
+   * ``loop_us``: elapsed microseconds in polling calls, including pending
+     dispatch before the loop.
+
+   These are inclusive, overlapping measurements: for example, loop time
+   includes sweeps, waits and pending dispatch, and a wait can include pending
+   work.  Do not add the time buckets to obtain a total.  They measure elapsed
+   time, not CPU time or signal latency.
+
+   Counter limits depend on the long integer implementation: with ``NONE``
+   they saturate at ``MP_SMALL_INT_MAX``, with ``LONGLONG`` they saturate at
+   2**63 - 1, and with ``MPZ`` they wrap modulo 2**64.  Individual timed
+   intervals wrap modulo 2**32 microseconds.  Reset the counters before they
+   reach their limit to continue measuring.  This method is available only
+   with ``MICROPY_PY_SELECT_PROFILE``.
