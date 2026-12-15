@@ -4,11 +4,19 @@
 from time import ticks_ms as ticks, ticks_diff, ticks_add
 import sys, select
 
-# Import TaskQueue and Task, preferring built-in C code over Python code
+# Import TaskQueue and Task, preferring built-in C code over Python code.
+# PrioTaskQueue is None when the task implementation has no priority support.
+PrioTaskQueue = None
 try:
-    from _asyncio import TaskQueue, Task
+    from _asyncio import *
 except:
-    from .task import TaskQueue, Task
+    from .task import *
+
+if PrioTaskQueue:
+    # Priority levels, a smaller number is more urgent
+    HIGH = 0
+    NORMAL = 1
+    LOW = 2
 
 
 ################################################################################
@@ -139,13 +147,23 @@ def _promote_to_task(aw, /):
     return aw if isinstance(aw, Task) else create_task(aw)
 
 
-# Create and schedule a new task from a coroutine
-def create_task(coro, /):
-    if not hasattr(coro, "send"):
-        raise TypeError("coroutine expected")
-    t = Task(coro, globals())
-    _task_queue.push(t)
-    return t
+if PrioTaskQueue:
+    # Create and schedule a new task from a coroutine, at the given priority level
+    def create_task(coro, /, priority=NORMAL):
+        if not hasattr(coro, "send"):
+            raise TypeError("coroutine expected")
+        t = Task(coro, globals(), priority)
+        _task_queue.push(t)
+        return t
+
+else:
+    # Create and schedule a new task from a coroutine
+    def create_task(coro, /):
+        if not hasattr(coro, "send"):
+            raise TypeError("coroutine expected")
+        t = Task(coro, globals())
+        _task_queue.push(t)
+        return t
 
 
 # Keep scheduling tasks until there are none left to schedule
@@ -263,8 +281,7 @@ _stop_task = None
 class Loop:
     _exc_handler = None
 
-    def create_task(coro, /):
-        return create_task(coro)
+    create_task = create_task
 
     def run_forever():
         global _stop_task
@@ -313,8 +330,8 @@ def current_task():
 
 def new_event_loop():
     global _task_queue, _io_queue
-    # TaskQueue of Task instances
-    _task_queue = TaskQueue()
+    # TaskQueue of Task instances, with one heap per priority level if supported
+    _task_queue = (PrioTaskQueue or TaskQueue)()
     # Task queue and poller for stream IO
     _io_queue = IOQueue()
     return Loop
