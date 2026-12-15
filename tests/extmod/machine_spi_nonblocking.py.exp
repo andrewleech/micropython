@@ -1,0 +1,93 @@
+blocking_write None
+blocking_read None b'abc'
+blocking_poll 4
+blocking_flush 0
+oversize ValueError
+switch_write 2
+switch_busy EAGAIN
+switch_still_busy None
+switch_blocking_write None
+switch_blocking_flush 0
+switch_nonblocking_write 1
+switch_nonblocking_busy None
+rx_initial 1
+rx_initial_transfers 0
+rx_write 3
+rx_write_busy 0
+rx_after_write 1
+rx_kick None
+rx_busy 0
+rx_complete 1
+switch_rx_ready EAGAIN
+rx_harvest 3 b'abc\x00\x00'
+rx_harvest_transfers 0
+rx_after_harvest 1
+rx_after_harvest_write 1
+tail_kick None
+tail_first 2 b'ab'
+tail_poll 1
+tail_rest 3 b'cde'
+tail_transfers 0
+tail_drained 1
+read_during_write None
+read_during_write_transfers 0
+read_after_write_poll 5
+read_after_write_retry None
+read_after_write_ready 1
+read_after_write_result 2 b'ab'
+closed write_busy
+closed_poll 32
+closed_op EBADF
+closed_op EBADF
+closed_op EBADF
+closed_op EBADF
+closed read_busy
+closed_poll 32
+closed_op EBADF
+closed_op EBADF
+closed_op EBADF
+closed_op EBADF
+closed ready
+closed_poll 32
+closed_op EBADF
+closed_op EBADF
+closed_op EBADF
+closed_op EBADF
+first_close method None
+live_write 7
+closed_ioctl_again 0
+live_read_kick None
+closed_ioctl_rx 0
+live_read b'survive'
+first_close ioctl 0
+second_ioctl_close 0
+live_write 7
+closed_ioctl_again 0
+live_read_kick None
+closed_ioctl_rx 0
+live_read b'survive'
+nostream_register OSError
+w1 3
+w2 None
+poll1 0
+poll2 4
+w3 2
+flush_busy EAGAIN
+flush_idle 0
+root_write 6
+root_read_kick None
+root_read b'rooted'
+view_write 4
+view_read_kick None
+view_read 4 b'.view.'
+duplex_view 4
+duplex_view_result b'.abcd.'
+duplex_start 4
+duplex_result b'dupx'
+cancel_kick None
+cancel_active None 5
+cancel_retry None
+cancel_ready None 5
+cancel_write 3
+cancel_during_write None 0
+cancel_write_done 5

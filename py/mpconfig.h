@@ -2149,6 +2149,19 @@ typedef time_t mp_timestamp_t;
 #define MICROPY_PY_MACHINE_SPI (0)
 #endif
 
+// Whether SPI ports can provide non-blocking transfers.
+#ifndef MICROPY_PY_MACHINE_SPI_NONBLOCKING
+#define MICROPY_PY_MACHINE_SPI_NONBLOCKING (0)
+#endif
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING && !defined(MICROPY_HW_MAX_SPI)
+#error "MICROPY_HW_MAX_SPI must be defined for non-blocking SPI"
+#endif
+
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING && (!MICROPY_ENABLE_GC || !MICROPY_ENABLE_SCHEDULER)
+#error "Non-blocking SPI requires GC and the scheduler"
+#endif
+
 // Whether to provide the "machine.SoftSPI" class
 #ifndef MICROPY_PY_MACHINE_SOFTSPI
 #define MICROPY_PY_MACHINE_SOFTSPI (0)
