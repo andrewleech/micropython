@@ -146,9 +146,21 @@ typedef struct _machine_mem_obj_t {
 } machine_mem_obj_t;
 
 #if MICROPY_PY_MACHINE_SPI_NONBLOCKING || MICROPY_PY_MACHINE_I2C_NONBLOCKING
+#if MICROPY_PY_SELECT_EVENT_SOURCE
+// MP_STREAM_SET_EVENT_SOURCE callback retained while event_refs registrations are held.
+// Written in thread context, read from IRQ context by mp_machine_nb_event_signal().
+#define MP_MACHINE_NB_EVENT_SOURCE \
+    void (*event_cb)(void *); \
+    void *event_ctx; \
+    uint16_t event_refs;
+#else
+#define MP_MACHINE_NB_EVENT_SOURCE
+#endif
+
 // Leading fields of the SPI and I2C non-blocking state structs, shared by the setblocking,
-// flush and irq code.
+// flush, irq and event-source code.
 #define MP_MACHINE_NB_COMMON \
+    MP_MACHINE_NB_EVENT_SOURCE \
     uint8_t mode_nb; /* setblocking(False) in effect */ \
     uint8_t irq_trigger; \
     uint8_t irq_pending
@@ -156,6 +168,32 @@ typedef struct _machine_mem_obj_t {
 typedef struct {
     MP_MACHINE_NB_COMMON;
 } mp_machine_nb_common_t;
+
+#if MICROPY_PY_SELECT_EVENT_SOURCE
+// MP_STREAM_SET_EVENT_SOURCE for a non-blocking SPI or I2C stream. A backend sets
+// nb_event_source in its protocol only if it calls mp_machine_nb_event_signal() after
+// every readiness change it makes outside the extmod completion hooks; otherwise
+// registration fails with MP_EINVAL and select polls the stream.
+mp_uint_t mp_machine_nb_set_event_source(mp_machine_nb_common_t *nb, bool supported, uintptr_t arg, int *errcode);
+
+// Calls the retained callback, if any. Call after publishing the new state; IRQ safe.
+static inline void mp_machine_nb_event_signal(mp_machine_nb_common_t *nb) {
+    void (*cb)(void *) = __atomic_load_n(&nb->event_cb, __ATOMIC_ACQUIRE);
+    if (cb != NULL) {
+        cb(nb->event_ctx);
+    }
+}
+
+// Drops every registration; call from the soft-reset path only.
+static inline void mp_machine_nb_event_source_reset(mp_machine_nb_common_t *nb) {
+    __atomic_store_n(&nb->event_cb, NULL, __ATOMIC_RELAXED);
+    nb->event_refs = 0;
+}
+
+#define MP_MACHINE_NB_EVENT_SIGNAL(nb) mp_machine_nb_event_signal((mp_machine_nb_common_t *)(nb))
+#else
+#define MP_MACHINE_NB_EVENT_SIGNAL(nb) ((void)0)
+#endif
 #endif
 
 #if MICROPY_PY_MACHINE_I2C || MICROPY_PY_MACHINE_SOFTI2C
@@ -217,6 +255,9 @@ typedef struct _mp_machine_i2c_p_t {
     mp_machine_i2c_nb_t *(*nb_get)(mp_obj_base_t * obj);
     int (*nb_start)(mp_obj_base_t *obj, uint16_t addr, size_t n, mp_machine_i2c_buf_t *bufs, unsigned int flags);
     void (*nb_abort)(mp_obj_base_t *obj);
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    bool nb_event_source; // see mp_machine_nb_set_event_source()
+    #endif
     #endif
 } mp_machine_i2c_p_t;
 
@@ -299,6 +340,9 @@ typedef struct _mp_machine_spi_p_t {
     bool (*nb_irqs_disabled)(mp_obj_base_t *obj);
     int (*nb_bind_system_user)(mp_obj_base_t *obj);
     bool nb_managed_lifetime;
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    bool nb_event_source; // see mp_machine_nb_set_event_source()
+    #endif
     #endif
 } mp_machine_spi_p_t;
 
