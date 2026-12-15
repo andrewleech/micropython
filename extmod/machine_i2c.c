@@ -33,6 +33,10 @@
 #include "py/runtime.h"
 #include "extmod/modmachine.h"
 
+#if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+#include "shared/runtime/mpirq.h"
+#endif
+
 #define SOFT_I2C_DEFAULT_TIMEOUT_US (50000) // 50ms
 
 #if MICROPY_PY_MACHINE_SOFTI2C
@@ -314,6 +318,233 @@ static int mp_machine_i2c_writeto(mp_obj_base_t *self, uint16_t addr, const uint
     return i2c_p->transfer(self, addr, 1, &buf, flags);
 }
 
+#if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+
+// Two slots per peripheral: the I2C object and the data owner. Both are set at start
+// and cleared by the completion hook.
+MP_REGISTER_ROOT_POINTER(void *machine_i2c_nb_root[MICROPY_HW_MAX_I2C * 2]);
+MP_REGISTER_ROOT_POINTER(struct _mp_irq_obj_t *machine_i2c_irq[MICROPY_HW_MAX_I2C]);
+
+static mp_machine_i2c_nb_t *machine_i2c_nb_get(mp_obj_base_t *self) {
+    const mp_machine_i2c_p_t *i2c_p = MP_OBJ_TYPE_GET_SLOT(self->type, protocol);
+    return i2c_p->nb_get == NULL ? NULL : i2c_p->nb_get(self);
+}
+
+// Returns the state struct if the object is in non-blocking mode, else NULL.
+static mp_machine_i2c_nb_t *machine_i2c_nb_mode(mp_obj_base_t *self) {
+    mp_machine_i2c_nb_t *nb = machine_i2c_nb_get(self);
+    return nb != NULL && nb->mode_nb ? nb : NULL;
+}
+
+static void machine_i2c_nb_refuse(mp_obj_base_t *self) {
+    if (machine_i2c_nb_mode(self) != NULL) {
+        mp_raise_OSError(MP_EOPNOTSUPP);
+    }
+}
+
+void mp_machine_i2c_nb_done(mp_machine_i2c_nb_t *nb, int err) {
+    mp_uint_t atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    if (nb->state == MP_MACHINE_I2C_NB_BUSY) {
+        nb->result = err;
+        MP_STATE_VM(machine_i2c_nb_root)[nb->index * 2] = NULL;
+        MP_STATE_VM(machine_i2c_nb_root)[nb->index * 2 + 1] = NULL;
+        nb->state = MP_MACHINE_I2C_NB_DONE;
+        mp_irq_obj_t *irq = MP_STATE_VM(machine_i2c_irq)[nb->index];
+        if (irq != NULL && nb->irq_trigger) {
+            nb->irq_pending = true;
+            mp_irq_handler(irq);
+        }
+    }
+    MICROPY_END_ATOMIC_SECTION(atomic_state);
+}
+
+// Thread context. Returns 0 when idle or after consuming a latched success,
+// -MP_EAGAIN while a transaction is in flight, else the latched -errno (consumed).
+static int machine_i2c_nb_reap(mp_machine_i2c_nb_t *nb) {
+    int ret = 0;
+    mp_uint_t atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    if (nb->state == MP_MACHINE_I2C_NB_BUSY) {
+        ret = -MP_EAGAIN;
+    } else if (nb->state == MP_MACHINE_I2C_NB_DONE) {
+        ret = nb->result;
+        nb->result = 0;
+        nb->state = MP_MACHINE_I2C_NB_IDLE;
+    }
+    MICROPY_END_ATOMIC_SECTION(atomic_state);
+    return ret;
+}
+
+// Returns false if a transaction is in flight. Raises an unreported error once instead of
+// allowing a start.
+static bool machine_i2c_nb_ready(mp_machine_i2c_nb_t *nb) {
+    int ret = machine_i2c_nb_reap(nb);
+    if (ret == -MP_EAGAIN) {
+        return false;
+    }
+    if (ret < 0) {
+        mp_raise_OSError(-ret);
+    }
+    return true;
+}
+
+static void machine_i2c_nb_begin(mp_obj_base_t *self, mp_machine_i2c_nb_t *nb, uint16_t addr,
+    unsigned int flags, const uint8_t *memaddr, size_t memaddr_len, mp_obj_t owner, uint8_t *buf, size_t len) {
+    const mp_machine_i2c_p_t *i2c_p = MP_OBJ_TYPE_GET_SLOT(self->type, protocol);
+    size_t n = 1;
+    mp_uint_t atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    MP_STATE_VM(machine_i2c_nb_root)[nb->index * 2] = self;
+    MP_STATE_VM(machine_i2c_nb_root)[nb->index * 2 + 1] = MP_OBJ_TO_PTR(owner);
+    if (memaddr_len != 0) {
+        // Write the memory address, then read, in one transaction.
+        flags |= MP_MACHINE_I2C_FLAG_WRITE1;
+        memcpy(nb->memaddr, memaddr, memaddr_len);
+        nb->bufs[0].len = memaddr_len;
+        nb->bufs[0].buf = nb->memaddr;
+        nb->bufs[1].len = len;
+        nb->bufs[1].buf = buf;
+        n = 2;
+    } else {
+        nb->bufs[0].len = len;
+        nb->bufs[0].buf = buf;
+    }
+    nb->state = MP_MACHINE_I2C_NB_BUSY;
+    MICROPY_END_ATOMIC_SECTION(atomic_state);
+
+    int ret = i2c_p->nb_start(self, addr, n, nb->bufs, flags);
+    if (ret < 0) {
+        atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+        MP_STATE_VM(machine_i2c_nb_root)[nb->index * 2] = NULL;
+        MP_STATE_VM(machine_i2c_nb_root)[nb->index * 2 + 1] = NULL;
+        nb->state = MP_MACHINE_I2C_NB_IDLE;
+        MICROPY_END_ATOMIC_SECTION(atomic_state);
+        mp_raise_OSError(-ret);
+    }
+}
+
+// Single-buffer transfer, optionally preceded by a memory address (read only).
+// Returns the payload length, or None if a transaction is in flight.
+static mp_obj_t machine_i2c_nb_rw(mp_obj_base_t *self, mp_machine_i2c_nb_t *nb, uint16_t addr,
+    unsigned int flags, const uint8_t *memaddr, size_t memaddr_len, mp_obj_t owner, const mp_buffer_info_t *bufinfo) {
+    if (!machine_i2c_nb_ready(nb)) {
+        return mp_const_none;
+    }
+    uint8_t *buf = bufinfo->buf;
+    if (bufinfo->len != 0) {
+        if (flags & MP_MACHINE_I2C_FLAG_READ) {
+            if (!mp_machine_nb_owned(owner, true)) {
+                mp_raise_ValueError(MP_ERROR_TEXT("receive buffer must own its storage"));
+            }
+        } else if (!mp_machine_nb_owned(owner, false)) {
+            buf = m_new(uint8_t, bufinfo->len);
+            memcpy(buf, bufinfo->buf, bufinfo->len);
+            owner = MP_OBJ_FROM_PTR(buf);
+        }
+    }
+    machine_i2c_nb_begin(self, nb, addr, flags, memaddr, memaddr_len, owner, buf, bufinfo->len);
+    return mp_obj_new_int_from_uint(bufinfo->len);
+}
+
+static mp_obj_t machine_i2c_nb_writevto(mp_obj_base_t *self, mp_machine_i2c_nb_t *nb, uint16_t addr,
+    size_t nitems, const mp_obj_t *items, bool stop) {
+    if (!machine_i2c_nb_ready(nb)) {
+        return mp_const_none;
+    }
+    mp_buffer_info_t bufinfo;
+    size_t total = 0;
+    for (size_t i = 0; i < nitems; ++i) {
+        mp_get_buffer_raise(items[i], &bufinfo, MP_BUFFER_READ);
+        total += bufinfo.len;
+    }
+    uint8_t *copy = m_new(uint8_t, total);
+    uint8_t *dest = copy;
+    for (size_t i = 0; i < nitems; ++i) {
+        mp_get_buffer_raise(items[i], &bufinfo, MP_BUFFER_READ);
+        if (bufinfo.len != 0) {
+            memcpy(dest, bufinfo.buf, bufinfo.len);
+            dest += bufinfo.len;
+        }
+    }
+    machine_i2c_nb_begin(self, nb, addr, stop ? MP_MACHINE_I2C_FLAG_STOP : 0, NULL, 0, MP_OBJ_FROM_PTR(copy), copy, total);
+    return mp_obj_new_int_from_uint(total);
+}
+
+static mp_obj_t machine_i2c_nb_writeto_mem(mp_obj_base_t *self, mp_machine_i2c_nb_t *nb, uint16_t addr,
+    const uint8_t *memaddr, size_t memaddr_len, const mp_buffer_info_t *bufinfo) {
+    if (!machine_i2c_nb_ready(nb)) {
+        return mp_const_none;
+    }
+    size_t total = memaddr_len + bufinfo->len;
+    uint8_t *copy = m_new(uint8_t, total);
+    if (total != 0) {
+        memcpy(copy, memaddr, memaddr_len);
+        memcpy(copy + memaddr_len, bufinfo->buf, bufinfo->len);
+    }
+    machine_i2c_nb_begin(self, nb, addr, MP_MACHINE_I2C_FLAG_STOP, NULL, 0, MP_OBJ_FROM_PTR(copy), copy, total);
+    return mp_obj_new_int_from_uint(bufinfo->len);
+}
+
+mp_uint_t mp_machine_i2c_stream_ioctl(mp_obj_t self_in, mp_uint_t request, uintptr_t arg, int *errcode) {
+    mp_machine_i2c_nb_t *nb = machine_i2c_nb_get(MP_OBJ_TO_PTR(self_in));
+    if (request == MP_STREAM_POLL) {
+        return nb->state == MP_MACHINE_I2C_NB_BUSY ? 0 : arg & (MP_STREAM_POLL_RD | MP_STREAM_POLL_WR);
+    }
+    if (request == MP_STREAM_FLUSH || request == MP_STREAM_TIMEOUT) {
+        if (request == MP_STREAM_TIMEOUT && arg == 0) {
+            nb->mode_nb = 1;
+            return 0;
+        }
+        // Switching to blocking mode also fails with EAGAIN while a transaction is in flight.
+        int ret = machine_i2c_nb_reap(nb);
+        if (ret < 0) {
+            *errcode = -ret;
+            return MP_STREAM_ERROR;
+        }
+        if (request == MP_STREAM_TIMEOUT) {
+            nb->mode_nb = 0;
+        }
+        return 0;
+    }
+    *errcode = MP_EINVAL;
+    return MP_STREAM_ERROR;
+}
+
+void mp_machine_i2c_nb_reconfigure(mp_obj_base_t *obj) {
+    const mp_machine_i2c_p_t *i2c_p = MP_OBJ_TYPE_GET_SLOT(obj->type, protocol);
+    if (i2c_p->nb_get == NULL) {
+        return;
+    }
+    mp_machine_i2c_nb_t *nb = i2c_p->nb_get(obj);
+    i2c_p->nb_abort(obj);
+    mp_uint_t atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    MP_STATE_VM(machine_i2c_nb_root)[nb->index * 2] = NULL;
+    MP_STATE_VM(machine_i2c_nb_root)[nb->index * 2 + 1] = NULL;
+    MP_STATE_VM(machine_i2c_irq)[nb->index] = NULL;
+    nb->state = MP_MACHINE_I2C_NB_IDLE;
+    nb->result = 0;
+    nb->mode_nb = 0;
+    nb->irq_trigger = 0;
+    nb->irq_pending = 0;
+    MICROPY_END_ATOMIC_SECTION(atomic_state);
+}
+
+void mp_machine_i2c_nb_soft_reset(void) {
+    for (size_t i = 0; i < MICROPY_HW_MAX_I2C; ++i) {
+        mp_obj_base_t *obj = MP_STATE_VM(machine_i2c_nb_root)[i * 2];
+        if (obj != NULL) {
+            mp_machine_i2c_nb_reconfigure(obj);
+        }
+        MP_STATE_VM(machine_i2c_irq)[i] = NULL;
+    }
+}
+
+#define MACHINE_I2C_NB_REFUSE(self) machine_i2c_nb_refuse(self)
+
+#else
+
+#define MACHINE_I2C_NB_REFUSE(self)
+
+#endif // MICROPY_PY_MACHINE_I2C_NONBLOCKING
+
 /******************************************************************************/
 // MicroPython bindings for generic machine.I2C
 
@@ -323,6 +554,9 @@ static mp_obj_t machine_i2c_init(size_t n_args, const mp_obj_t *args, mp_map_t *
     if (i2c_p->init == NULL) {
         mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("I2C operation not supported"));
     }
+    #if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    mp_machine_i2c_nb_reconfigure(self);
+    #endif
     i2c_p->init(self, n_args - 1, args + 1, kw_args);
     return mp_const_none;
 }
@@ -331,6 +565,9 @@ MP_DEFINE_CONST_FUN_OBJ_KW(machine_i2c_init_obj, 1, machine_i2c_init);
 static mp_obj_t machine_i2c_deinit(mp_obj_t self_in) {
     mp_obj_base_t *self = (mp_obj_base_t *)MP_OBJ_TO_PTR(self_in);
     mp_machine_i2c_p_t *i2c_p = (mp_machine_i2c_p_t *)MP_OBJ_TYPE_GET_SLOT(self->type, protocol);
+    #if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    mp_machine_i2c_nb_reconfigure(self);
+    #endif
     if (i2c_p->deinit != NULL) {
         i2c_p->deinit(self);
     }
@@ -340,6 +577,7 @@ MP_DEFINE_CONST_FUN_OBJ_1(machine_i2c_deinit_obj, machine_i2c_deinit);
 
 static mp_obj_t machine_i2c_scan(mp_obj_t self_in) {
     mp_obj_base_t *self = MP_OBJ_TO_PTR(self_in);
+    MACHINE_I2C_NB_REFUSE(self);
     mp_obj_t list = mp_obj_new_list(0, NULL);
     // 7-bit addresses 0b0000xxx and 0b1111xxx are reserved
     for (int addr = 0x08; addr < 0x78; ++addr) {
@@ -432,6 +670,7 @@ MP_DEFINE_CONST_FUN_OBJ_2(machine_i2c_write_obj, machine_i2c_write);
 
 static mp_obj_t machine_i2c_readfrom(size_t n_args, const mp_obj_t *args) {
     mp_obj_base_t *self = (mp_obj_base_t *)MP_OBJ_TO_PTR(args[0]);
+    MACHINE_I2C_NB_REFUSE(self);
     mp_int_t addr = mp_obj_get_int(args[1]);
     vstr_t vstr;
     vstr_init_len(&vstr, mp_obj_get_int(args[2]));
@@ -450,6 +689,13 @@ static mp_obj_t machine_i2c_readfrom_into(size_t n_args, const mp_obj_t *args) {
     mp_buffer_info_t bufinfo;
     mp_get_buffer_raise(args[2], &bufinfo, MP_BUFFER_WRITE);
     bool stop = (n_args == 3) ? true : mp_obj_is_true(args[3]);
+    #if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    mp_machine_i2c_nb_t *nb = machine_i2c_nb_mode(self);
+    if (nb != NULL) {
+        return machine_i2c_nb_rw(self, nb, addr, MP_MACHINE_I2C_FLAG_READ | (stop ? MP_MACHINE_I2C_FLAG_STOP : 0),
+            NULL, 0, args[2], &bufinfo);
+    }
+    #endif
     int ret = mp_machine_i2c_readfrom(self, addr, bufinfo.buf, bufinfo.len, stop);
     if (ret < 0) {
         mp_raise_OSError(-ret);
@@ -464,6 +710,12 @@ static mp_obj_t machine_i2c_writeto(size_t n_args, const mp_obj_t *args) {
     mp_buffer_info_t bufinfo;
     mp_get_buffer_raise(args[2], &bufinfo, MP_BUFFER_READ);
     bool stop = (n_args == 3) ? true : mp_obj_is_true(args[3]);
+    #if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    mp_machine_i2c_nb_t *nb = machine_i2c_nb_mode(self);
+    if (nb != NULL) {
+        return machine_i2c_nb_rw(self, nb, addr, stop ? MP_MACHINE_I2C_FLAG_STOP : 0, NULL, 0, args[2], &bufinfo);
+    }
+    #endif
     int ret = mp_machine_i2c_writeto(self, addr, bufinfo.buf, bufinfo.len, stop);
     if (ret < 0) {
         mp_raise_OSError(-ret);
@@ -484,6 +736,13 @@ static mp_obj_t machine_i2c_writevto(size_t n_args, const mp_obj_t *args) {
 
     // Get the stop argument
     bool stop = (n_args == 3) ? true : mp_obj_is_true(args[3]);
+
+    #if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    mp_machine_i2c_nb_t *nb = machine_i2c_nb_mode(self);
+    if (nb != NULL) {
+        return machine_i2c_nb_writevto(self, nb, addr, nitems, items, stop);
+    }
+    #endif
 
     // Extract all buffer data, skipping zero-length buffers
     size_t alloc = nitems == 0 ? 1 : nitems;
@@ -589,6 +848,7 @@ static const mp_arg_t machine_i2c_mem_allowed_args[] = {
 
 static mp_obj_t machine_i2c_readfrom_mem(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     enum { ARG_addr, ARG_memaddr, ARG_n, ARG_addrsize };
+    MACHINE_I2C_NB_REFUSE(MP_OBJ_TO_PTR(pos_args[0]));
     mp_arg_val_t args[MP_ARRAY_SIZE(machine_i2c_mem_allowed_args)];
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args,
         MP_ARRAY_SIZE(machine_i2c_mem_allowed_args), machine_i2c_mem_allowed_args, args);
@@ -619,6 +879,17 @@ static mp_obj_t machine_i2c_readfrom_mem_into(size_t n_args, const mp_obj_t *pos
     mp_buffer_info_t bufinfo;
     mp_get_buffer_raise(args[ARG_buf].u_obj, &bufinfo, MP_BUFFER_WRITE);
 
+    #if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    mp_obj_base_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    mp_machine_i2c_nb_t *nb = machine_i2c_nb_mode(self);
+    if (nb != NULL) {
+        uint8_t memaddr_buf[4];
+        size_t memaddr_len = fill_memaddr_buf(memaddr_buf, args[ARG_memaddr].u_int, args[ARG_addrsize].u_int);
+        return machine_i2c_nb_rw(self, nb, args[ARG_addr].u_int,
+            MP_MACHINE_I2C_FLAG_READ | MP_MACHINE_I2C_FLAG_STOP, memaddr_buf, memaddr_len, args[ARG_buf].u_obj, &bufinfo);
+    }
+    #endif
+
     // do the transfer
     int ret = read_mem(pos_args[0], args[ARG_addr].u_int, args[ARG_memaddr].u_int,
         args[ARG_addrsize].u_int, bufinfo.buf, bufinfo.len);
@@ -639,6 +910,16 @@ static mp_obj_t machine_i2c_writeto_mem(size_t n_args, const mp_obj_t *pos_args,
     mp_buffer_info_t bufinfo;
     mp_get_buffer_raise(args[ARG_buf].u_obj, &bufinfo, MP_BUFFER_READ);
 
+    #if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    mp_obj_base_t *self = MP_OBJ_TO_PTR(pos_args[0]);
+    mp_machine_i2c_nb_t *nb = machine_i2c_nb_mode(self);
+    if (nb != NULL) {
+        uint8_t memaddr_buf[4];
+        size_t memaddr_len = fill_memaddr_buf(memaddr_buf, args[ARG_memaddr].u_int, args[ARG_addrsize].u_int);
+        return machine_i2c_nb_writeto_mem(self, nb, args[ARG_addr].u_int, memaddr_buf, memaddr_len, &bufinfo);
+    }
+    #endif
+
     // do the transfer
     int ret = write_mem(pos_args[0], args[ARG_addr].u_int, args[ARG_memaddr].u_int,
         args[ARG_addrsize].u_int, bufinfo.buf, bufinfo.len);
@@ -649,6 +930,55 @@ static mp_obj_t machine_i2c_writeto_mem(size_t n_args, const mp_obj_t *pos_args,
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(machine_i2c_writeto_mem_obj, 1, machine_i2c_writeto_mem);
+
+#if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+static mp_uint_t machine_i2c_irq_trigger(mp_obj_t self_in, mp_uint_t trigger) {
+    return mp_machine_nb_irq_trigger((mp_machine_nb_common_t *)machine_i2c_nb_get(MP_OBJ_TO_PTR(self_in)), trigger);
+}
+
+static mp_uint_t machine_i2c_irq_info(mp_obj_t self_in, mp_uint_t info) {
+    return mp_machine_nb_irq_info((mp_machine_nb_common_t *)machine_i2c_nb_get(MP_OBJ_TO_PTR(self_in)), info);
+}
+
+static const mp_irq_methods_t machine_i2c_irq_methods = {
+    .trigger = machine_i2c_irq_trigger,
+    .info = machine_i2c_irq_info,
+};
+
+static mp_obj_t machine_i2c_irq(size_t n_args, const mp_obj_t *args, mp_map_t *kw_args) {
+    static const mp_arg_t allowed_args[] = {
+        { MP_QSTR_handler, MP_ARG_OBJ, {.u_rom_obj = MP_ROM_NONE} },
+        { MP_QSTR_trigger, MP_ARG_INT, {.u_int = 1} },
+        { MP_QSTR_hard, MP_ARG_BOOL, {.u_bool = false} },
+    };
+    mp_machine_i2c_nb_t *nb = machine_i2c_nb_get(MP_OBJ_TO_PTR(args[0]));
+    if (nb == NULL) {
+        mp_raise_OSError(MP_EOPNOTSUPP);
+    }
+    bool configure = n_args > 1 || kw_args->used != 0;
+    mp_arg_val_t parsed[MP_ARRAY_SIZE(allowed_args)];
+    if (configure) {
+        mp_arg_parse_all(n_args - 1, args + 1, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, parsed);
+        if (parsed[2].u_bool || (parsed[1].u_int & ~1)) {
+            mp_raise_ValueError(MP_ERROR_TEXT("invalid IRQ configuration"));
+        }
+    }
+    mp_irq_obj_t *irq = MP_STATE_VM(machine_i2c_irq)[nb->index];
+    if (irq == NULL) {
+        irq = mp_irq_new(&machine_i2c_irq_methods, args[0]);
+    }
+    if (configure) {
+        mp_uint_t atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+        irq->handler = parsed[0].u_obj;
+        MP_STATE_VM(machine_i2c_irq)[nb->index] = parsed[0].u_obj == mp_const_none ? NULL : irq;
+        nb->irq_trigger = parsed[1].u_int;
+        nb->irq_pending = false;
+        MICROPY_END_ATOMIC_SECTION(atomic_state);
+    }
+    return MP_OBJ_FROM_PTR(irq);
+}
+static MP_DEFINE_CONST_FUN_OBJ_KW(machine_i2c_irq_obj, 1, machine_i2c_irq);
+#endif
 
 static const mp_rom_map_elem_t machine_i2c_locals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&machine_i2c_init_obj) },
@@ -671,6 +1001,13 @@ static const mp_rom_map_elem_t machine_i2c_locals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_readfrom_mem), MP_ROM_PTR(&machine_i2c_readfrom_mem_obj) },
     { MP_ROM_QSTR(MP_QSTR_readfrom_mem_into), MP_ROM_PTR(&machine_i2c_readfrom_mem_into_obj) },
     { MP_ROM_QSTR(MP_QSTR_writeto_mem), MP_ROM_PTR(&machine_i2c_writeto_mem_obj) },
+
+    #if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+    { MP_ROM_QSTR(MP_QSTR_setblocking), MP_ROM_PTR(&mp_machine_nb_setblocking_obj) },
+    { MP_ROM_QSTR(MP_QSTR_flush), MP_ROM_PTR(&mp_machine_nb_flush_obj) },
+    { MP_ROM_QSTR(MP_QSTR_irq), MP_ROM_PTR(&machine_i2c_irq_obj) },
+    { MP_ROM_QSTR(MP_QSTR_IRQ_DONE), MP_ROM_INT(1) },
+    #endif
 };
 MP_DEFINE_CONST_DICT(mp_machine_i2c_locals_dict, machine_i2c_locals_dict_table);
 
