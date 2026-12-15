@@ -1,0 +1,16 @@
+0 1 2
+1 0
+2
+ValueError
+ValueError
+HNL -> HNL
+HLN -> HNL
+NHL -> HNL
+NLH -> HNL
+LHN -> HNL
+LNH -> HNL
+h1 h2 n1 n2 l1 l2
+H 0 1 2 0 1 2 0 1 2
+N 0 1 2 0 1 2 0 1 2
+L 0 1 2 0 1 2 0 1 2
+H H H N N N L L L
