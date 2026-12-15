@@ -1,0 +1,7 @@
+threadsafeflag unarmed allocation ok
+threadsafeflag callback pairs ok
+threadsafeflag callback mismatch fallback ok
+threadsafeflag declares signal source ok
+threadsafeflag cross thread wake ok
+threadsafeflag registration race ok
+threadsafeflag wake after gc ok
