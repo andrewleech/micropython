@@ -117,6 +117,39 @@ mp_uint_t mp_machine_nb_irq_info(mp_machine_nb_common_t *nb, mp_uint_t info) {
     MICROPY_END_ATOMIC_SECTION(atomic_state);
     return result;
 }
+
+#if MICROPY_PY_SELECT_EVENT_SOURCE
+// Every poll set passes the same cb/ctx pair (py/stream.h), so one retained pair serves
+// all of them. The pair is dropped when the last registration leaves; registrations that
+// are never unregistered (abandoned poll sets) keep it armed, and the count saturates.
+mp_uint_t mp_machine_nb_set_event_source(mp_machine_nb_common_t *nb, bool supported, uintptr_t arg, int *errcode) {
+    mp_stream_event_source_t *source = (mp_stream_event_source_t *)arg;
+    if (!supported) {
+        *errcode = MP_EINVAL;
+        return MP_STREAM_ERROR;
+    }
+    if (source->op == MP_STREAM_EVENT_OP_REGISTER) {
+        if (nb->event_cb == NULL) {
+            nb->event_ctx = source->ctx;
+            __atomic_store_n(&nb->event_cb, source->cb, __ATOMIC_RELEASE);
+        } else if (nb->event_cb != source->cb || nb->event_ctx != source->ctx) {
+            *errcode = MP_EBUSY;
+            return MP_STREAM_ERROR;
+        }
+        if (nb->event_refs != UINT16_MAX) {
+            nb->event_refs += 1;
+        }
+        source->fd = -1;
+        source->fd_events = 0;
+        source->flags = MP_STREAM_EVENT_SOURCE_SIGNAL;
+    } else if (source->op == MP_STREAM_EVENT_OP_UNREGISTER) {
+        if (nb->event_refs != 0 && nb->event_refs != UINT16_MAX && --nb->event_refs == 0) {
+            __atomic_store_n(&nb->event_cb, NULL, __ATOMIC_RELAXED);
+        }
+    }
+    return 0;
+}
+#endif
 #endif
 
 #if MICROPY_PY_MACHINE_SPI || MICROPY_PY_MACHINE_SOFTSPI || MICROPY_PY_MACHINE_SPI_NONBLOCKING
@@ -189,6 +222,7 @@ void mp_machine_spi_nb_hardware_done(mp_machine_spi_nb_t *nb, int error) {
     if (nb->state == NB_ACTIVE) {
         nb->hw_error = error;
         __atomic_store_n(&nb->state, error ? NB_HW_ERROR : NB_HW_DONE, __ATOMIC_RELEASE);
+        MP_MACHINE_NB_EVENT_SIGNAL(nb);
         mp_irq_obj_t *irq = MP_STATE_VM(machine_spi_irq)[nb->index];
         if (irq != NULL && nb->irq_trigger) {
             nb->irq_pending = true;
@@ -264,6 +298,9 @@ int mp_machine_spi_nb_reconfigure(mp_obj_base_t *obj) {
         MP_STATE_VM(machine_spi_irq)[spi->nb_index(obj)] = NULL;
     }
     MICROPY_END_ATOMIC_SECTION(atomic_state);
+    if (!error) {
+        MP_MACHINE_NB_EVENT_SIGNAL(nb);
+    }
     return error;
 }
 static int machine_spi_nb_abort(mp_obj_base_t *obj, bool rx_only, bool close) {
@@ -326,6 +363,7 @@ static int machine_spi_nb_abort(mp_obj_base_t *obj, bool rx_only, bool close) {
         if (error) {
             nb->state = NB_FAULT;
             MICROPY_END_ATOMIC_SECTION(atomic_state);
+            MP_MACHINE_NB_EVENT_SIGNAL(nb);
             return MP_EIO;
         }
         size_t root = spi->nb_index(obj) * 3;
@@ -346,6 +384,7 @@ static int machine_spi_nb_abort(mp_obj_base_t *obj, bool rx_only, bool close) {
         }
         nb->state = NB_IDLE;
         MICROPY_END_ATOMIC_SECTION(atomic_state);
+        MP_MACHINE_NB_EVENT_SIGNAL(nb);
         return 0;
     }
 }
@@ -551,6 +590,11 @@ mp_uint_t mp_machine_spi_stream_ioctl(mp_obj_t self_in, mp_uint_t request, uintp
         }
         return result;
     }
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    if (request == MP_STREAM_SET_EVENT_SOURCE) {
+        return mp_machine_nb_set_event_source((mp_machine_nb_common_t *)nb, spi->nb_event_source, arg, errcode);
+    }
+    #endif
     if (request == MP_STREAM_CLOSE) {
         if (nb->closed) {
             return 0;
@@ -612,6 +656,8 @@ mp_uint_t mp_machine_spi_stream_ioctl(mp_obj_t self_in, mp_uint_t request, uintp
             *errcode = error;
             return MP_STREAM_ERROR;
         }
+        // setblocking(True) makes the stream ready even while the backend has no free claim.
+        MP_MACHINE_NB_EVENT_SIGNAL(nb);
         return 0;
     }
     *errcode = MP_EINVAL;

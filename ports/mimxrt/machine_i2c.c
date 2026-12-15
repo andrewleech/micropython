@@ -314,6 +314,14 @@ static void machine_i2c_deinit(mp_obj_base_t *self_in) {
     }
 }
 
+#if MICROPY_PY_SELECT_EVENT_SOURCE
+void machine_i2c_nb_event_source_reset(void) {
+    for (size_t i = 0; i < MP_ARRAY_SIZE(machine_i2c_nb_state); ++i) {
+        mp_machine_nb_event_source_reset((mp_machine_nb_common_t *)&machine_i2c_nb_state[i].nb);
+    }
+}
+#endif
+
 #endif
 
 static const mp_machine_i2c_p_t machine_i2c_p = {
@@ -323,6 +331,9 @@ static const mp_machine_i2c_p_t machine_i2c_p = {
     .nb_get = machine_i2c_nb_get,
     .nb_start = machine_i2c_nb_start,
     .nb_abort = machine_i2c_nb_abort,
+    #if MICROPY_PY_SELECT_EVENT_SOURCE
+    .nb_event_source = true,
+    #endif
     #endif
     .transfer = mp_machine_i2c_transfer_adaptor,
     .transfer_single = machine_i2c_transfer_single,
