@@ -57,10 +57,17 @@
 #define MICROPY_PY_MACHINE_ENCODER_ENTRY
 #define MICROPY_PY_MACHINE_COUNTER_ENTRY
 #endif
+#if MICROPY_PY_MACHINE_PIN_EVENT
+#define MICROPY_PY_MACHINE_PIN_EVENT_ENTRY { MP_ROM_QSTR(MP_QSTR_PinEvent), MP_ROM_PTR(&machine_pin_event_type) },
+#else
+#define MICROPY_PY_MACHINE_PIN_EVENT_ENTRY
+#endif
+
 
 #define MICROPY_PY_MACHINE_EXTRA_GLOBALS \
     MICROPY_PY_MACHINE_LED_ENTRY \
     { MP_ROM_QSTR(MP_QSTR_Pin),                 MP_ROM_PTR(&machine_pin_type) }, \
+    MICROPY_PY_MACHINE_PIN_EVENT_ENTRY \
     { MP_ROM_QSTR(MP_QSTR_Timer),               MP_ROM_PTR(&machine_timer_type) }, \
     { MP_ROM_QSTR(MP_QSTR_RTC),                 MP_ROM_PTR(&machine_rtc_type) }, \
     MICROPY_PY_MACHINE_ENCODER_ENTRY \

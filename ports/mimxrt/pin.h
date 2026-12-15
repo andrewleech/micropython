@@ -143,6 +143,9 @@ typedef struct _machine_pin_irq_obj_t {
 // ------------------------------------------------------------------------------------------------------------------ //
 
 extern const mp_obj_type_t machine_pin_af_type;
+#if MICROPY_PY_MACHINE_PIN_EVENT
+extern const mp_obj_type_t machine_pin_event_type;
+#endif
 
 // ------------------------------------------------------------------------------------------------------------------ //
 
