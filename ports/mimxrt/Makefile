@@ -26,6 +26,8 @@ UF2CONV ?= $(TOP)/tools/uf2conv.py
 # MicroPython feature configurations
 MICROPY_VFS_LFS2 ?= 1
 MICROPY_VFS_FAT ?= 1
+MICROPY_PY_MACHINE_SPI_NONBLOCKING ?= 0
+CFLAGS += -DMICROPY_PY_MACHINE_SPI_NONBLOCKING=$(MICROPY_PY_MACHINE_SPI_NONBLOCKING)
 
 # qstr definitions (must come before including py.mk)
 QSTR_DEFS += qstrdefsport.h

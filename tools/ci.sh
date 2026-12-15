@@ -363,6 +363,8 @@ function ci_mimxrt_build {
     make ${MAKEOPTS} -C ports/mimxrt BOARD=TEENSY40 USER_C_MODULES=../../examples/usercmodule
     make ${MAKEOPTS} -C ports/mimxrt BOARD=MIMXRT1060_EVK submodules
     make ${MAKEOPTS} -C ports/mimxrt BOARD=MIMXRT1060_EVK CFLAGS_EXTRA=-DMICROPY_HW_USB_MSC=1
+    make ${MAKEOPTS} -C ports/mimxrt BOARD=SEEED_ARCH_MIX submodules
+    make ${MAKEOPTS} -C ports/mimxrt BOARD=SEEED_ARCH_MIX MICROPY_PY_MACHINE_SPI_NONBLOCKING=1
 }
 
 ########################################################################################
@@ -638,6 +640,7 @@ function ci_stm32_nucleo_build {
     # Test building various MCU families, some with additional options.
     make ${MAKEOPTS} -C ports/stm32 BOARD=NUCLEO_F091RC
     make ${MAKEOPTS} -C ports/stm32 BOARD=STM32H573I_DK CFLAGS_EXTRA='-DMICROPY_HW_TINYUSB_STACK=1'
+    make ${MAKEOPTS} -C ports/stm32 BOARD=NUCLEO_H563ZI CFLAGS_EXTRA='-DMICROPY_PY_MACHINE_SPI_NONBLOCKING=1'
     make ${MAKEOPTS} -C ports/stm32 BOARD=NUCLEO_H743ZI COPT=-O2 CFLAGS_EXTRA='-DMICROPY_PY_THREAD=1'
     make ${MAKEOPTS} -C ports/stm32 BOARD=NUCLEO_L073RZ
     make ${MAKEOPTS} -C ports/stm32 BOARD=NUCLEO_L476RG DEBUG=1

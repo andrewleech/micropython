@@ -122,8 +122,27 @@ static uint32_t TIMx_Config(mp_obj_t timer) {
     }
 }
 
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+static const dma_descr_t *dac_dma_descr(uint32_t dac_channel) {
+    #if defined(STM32L452xx)
+    (void)dac_channel;
+    return &dma_DAC_1_TX;
+    #else
+    return dac_channel == DAC_CHANNEL_1 ? &dma_DAC_1_TX : &dma_DAC_2_TX;
+    #endif
+}
+
+static void dac_stop_dma(uint32_t dac_channel) {
+    DAC->CR &= ~(DAC_CR_DMAEN1 << dac_channel);
+    dma_release_persistent(dac_dma_descr(dac_channel), true);
+}
+#endif
+
 static void dac_deinit(uint32_t dac_channel) {
     DAC->CR &= ~(DAC_CR_EN1 << dac_channel);
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    dac_stop_dma(dac_channel);
+    #endif
     #if defined(STM32G0) || defined(STM32G4) || defined(STM32H5) || defined(STM32H7) || defined(STM32L4) || defined(STM32U5)
     DAC->MCR = (DAC->MCR & ~(DAC_MCR_MODE1_Msk << dac_channel)) | (DAC_OUTPUTBUFFER_DISABLE << dac_channel);
     #else
@@ -201,6 +220,9 @@ static void dac_start_dma(uint32_t dac_channel, const dma_descr_t *dma_descr, ui
     dma_nohal_deinit(dma_descr);
     dma_nohal_init(dma_descr, DMA_MEMORY_TO_PERIPH | dma_mode | dma_align);
     dma_nohal_start(dma_descr, (uint32_t)buf, base + dac_align, len);
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    dma_persistent_started(dma_descr);
+    #endif
 
     DAC->CR |= DAC_CR_EN1 << dac_channel;
 }
@@ -222,6 +244,7 @@ static void pyb_dac_reconfigure(pyb_dac_obj_t *self, uint32_t cr, uint32_t outbu
     bool restart = false;
     const uint32_t cr_mask = DAC_CR_DMAEN1 | DAC_CR_MAMP1 | DAC_CR_WAVE1 | DAC_CR_TSEL1 | DAC_CR_TEN1 | DAC_CR_EN1;
     if (((DAC->CR >> self->dac_channel) & cr_mask) != (cr | DAC_CR_EN1)) {
+        #if !MICROPY_PY_MACHINE_SPI_NONBLOCKING
         const dma_descr_t *tx_dma_descr;
         if (self->dac_channel == DAC_CHANNEL_1) {
             tx_dma_descr = &dma_DAC_1_TX;
@@ -230,7 +253,12 @@ static void pyb_dac_reconfigure(pyb_dac_obj_t *self, uint32_t cr, uint32_t outbu
             tx_dma_descr = &dma_DAC_2_TX;
         #endif
         }
+        #endif
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+        dac_stop_dma(self->dac_channel);
+        #else
         dma_nohal_deinit(tx_dma_descr);
+        #endif
         dac_config_channel(self->dac_channel, cr, outbuf);
         restart = true;
     }
@@ -283,6 +311,9 @@ static mp_obj_t pyb_dac_init_helper(pyb_dac_obj_t *self, size_t n_args, const mp
 
     // Stop the DAC in case it was already running
     DAC->CR &= ~(DAC_CR_EN1 << self->dac_channel);
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    dac_stop_dma(self->dac_channel);
+    #endif
 
     // set bit resolution
     if (args[0].u_int == 8 || args[0].u_int == 12) {
@@ -474,6 +505,13 @@ mp_obj_t pyb_dac_write_timed(size_t n_args, const mp_obj_t *pos_args, mp_map_t *
         dac_trigger = TIMx_Config(args[1].u_obj);
     }
 
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    dac_stop_dma(self->dac_channel);
+    int dma_error = dma_claim_persistent(dac_dma_descr(self->dac_channel), args[2].u_int == DMA_NORMAL);
+    if (dma_error != 0) {
+        mp_raise_OSError(dma_error);
+    }
+    #endif
     dac_config_channel(self->dac_channel, DAC_CR_DMAEN1 | dac_trigger, self->outbuf_waveform);
 
     const dma_descr_t *tx_dma_descr;

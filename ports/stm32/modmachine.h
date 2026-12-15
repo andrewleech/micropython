@@ -31,6 +31,9 @@
 void machine_init(void);
 void machine_deinit(void);
 void machine_i2s_init0();
+#if MICROPY_PY_MACHINE_I2S && MICROPY_PY_MACHINE_SPI_NONBLOCKING
+void machine_i2s_deinit_all(void);
+#endif
 void machine_pwm_deinit_all(void);
 #if MICROPY_PY_MACHINE_MEM_BACKUP
 void machine_mem_backup_init(void);

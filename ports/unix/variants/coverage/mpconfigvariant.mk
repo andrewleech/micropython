@@ -11,5 +11,6 @@ LDFLAGS += -fprofile-arcs -ftest-coverage
 
 FROZEN_MANIFEST ?= $(VARIANT_DIR)/manifest.py
 
-SRC_C += coverage.c
+SRC_C += coverage.c coverage_spi.c
+SHARED_SRC_C_EXTRA += runtime/mpirq.c
 SRC_CXX += coveragecpp.cpp

@@ -1,0 +1,25 @@
+count_hello 1
+count_buffered 0
+count_world 1
+read_write_busy 0 0
+read_capture_busy 1 0
+read b'world'
+read_transfers 1
+readexactly_busy 1 0
+readexactly b'world'
+readexactly_transfers 1
+readinto_busy False 1 0
+readinto 5 b'world'
+readinto_transfers 1
+stream_closed
+closed_reader EBADF
+other_task ran
+closing_read_busy False 1 0
+closed_pending_reader EBADF
+reader_cancel CancelledError
+capture_before_cancel 0
+capture_after_cancel 5
+callback_old_close 0
+callback [(True, 1)]
+callback_flags_cleared 0
+done

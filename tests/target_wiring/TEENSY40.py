@@ -13,6 +13,8 @@ uart_loopback_args = (1,)
 uart_loopback_kwargs = {}
 
 spi_standalone_args_list = [()]
+spi_loopback_args = (0,)
+spi_loopback_kwargs = {}
 
 pwm_loopback_pins = [
     ("D0", "D1"),  # FLEXPWM X and UART 1
