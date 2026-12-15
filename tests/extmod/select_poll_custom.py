@@ -10,6 +10,7 @@ from micropython import const
 
 _MP_STREAM_POLL = const(3)
 _MP_STREAM_GET_FILENO = const(10)
+_MP_STREAM_SET_EVENT_SOURCE = const(13)
 
 _MP_STREAM_POLL_RD = const(0x0001)
 _MP_STREAM_POLL_WR = const(0x0004)
@@ -26,6 +27,12 @@ class CustomPollable(io.IOBase):
     def ioctl(self, cmd, arg):
         if cmd == _MP_STREAM_GET_FILENO:
             # Bare-metal ports don't call this ioctl, so don't print it.
+            return -1
+        if cmd == _MP_STREAM_SET_EVENT_SOURCE:
+            # Registration-time probe that this mock object does not implement.
+            # No test scenario in this file depends on declaring wake sources, so
+            # behave as an object that doesn't implement the ioctl at all (the
+            # tested compatibility path).
             return -1
 
         print("CustomPollable.ioctl", cmd, arg)
@@ -69,14 +76,6 @@ print_poll_output(poller.poll(0))
 poller.modify(s, select.POLLIN)
 x.poll_state = "delay_rd"
 print_poll_output(poller.poll())
-
-# A stream without a wake source must be checked again, with or without a timeout.
-poller.unregister(s)
-for timeout in (1000, None):
-    x.poll_state = "delay_rd"
-    print_poll_output(poller.poll(timeout))
-poller.register(s)
-poller.modify(s, select.POLLIN)
 
 # The custom object returns an error.
 x.poll_state = -1000

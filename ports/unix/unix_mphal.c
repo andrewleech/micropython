@@ -48,11 +48,11 @@ typedef uint64_t wake_event_token_t;
 typedef uint8_t wake_event_token_t;
 #endif
 
-// The wake event: a Linux eventfd, or a self-pipe elsewhere.  Reading
-// wake_event_fd drains it, writing wake_event_wr_fd raises it; on Linux both
-// are the same descriptor, and both are negative when not initialised.
+// A Linux eventfd or self-pipe, shared only when per-thread objects are disabled.
+#if !MICROPY_HAL_HAS_WAKE_OBJ
 static int wake_event_fd = -1;
 static int wake_event_wr_fd = -1;
+#endif
 
 #ifndef __linux__
 static int set_cloexec_nonblock(int fd) {
@@ -65,44 +65,52 @@ static int set_cloexec_nonblock(int fd) {
 }
 #endif
 
-void mp_hal_wake_event_init(void) {
+#if defined(MICROPY_UNIX_COVERAGE)
+// Exercise the degraded wake-object path without exhausting descriptors.
+bool mp_hal_wake_obj_force_open_failure;
+#endif
+
+// Open an eventfd or self-pipe, leaving the outputs untouched on failure.
+static bool open_wake_fds(int *rd_out, int *wr_out) {
+    int rd = -1;
+    int wr = -1;
+    #if defined(MICROPY_UNIX_COVERAGE)
+    if (mp_hal_wake_obj_force_open_failure) {
+        errno = EMFILE;
+        return false;
+    }
+    #endif
     #ifdef __linux__
-    wake_event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    wake_event_wr_fd = wake_event_fd;
+    rd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    wr = rd;
     #else
     int fds[2];
     if (pipe(fds) == 0) {
         if (set_cloexec_nonblock(fds[0]) == 0 && set_cloexec_nonblock(fds[1]) == 0) {
-            wake_event_fd = fds[0];
-            wake_event_wr_fd = fds[1];
+            rd = fds[0];
+            wr = fds[1];
         } else {
             close(fds[0]);
             close(fds[1]);
         }
     }
     #endif
-    if (wake_event_fd < 0) {
-        fprintf(stderr, "FATAL: cannot create wake event: %s\n", strerror(errno));
-        exit(1);
+    if (rd < 0) {
+        return false;
     }
-    if (wake_event_fd >= FD_SETSIZE) {
-        // Waiting on it uses select(), and FD_SET() is undefined from here up.
-        fprintf(stderr, "FATAL: wake event fd %d exceeds FD_SETSIZE\n", wake_event_fd);
-        exit(1);
+    if (rd >= FD_SETSIZE) {
+        // Waiting on it uses select(), and FD_SET() is undefined from here up. Closed
+        // rather than kept, so a descriptor too high to wait on does not hold a slot that
+        // would let a later, lower-numbered claim succeed.
+        if (wr != rd) {
+            close(wr);
+        }
+        close(rd);
+        return false;
     }
-}
-
-void mp_hal_wake_event_deinit(void) {
-    // Cleared before closing, so a concurrent raise is dropped rather than
-    // written to a reused descriptor.
-    int rd = wake_event_fd;
-    int wr = wake_event_wr_fd;
-    wake_event_fd = -1;
-    wake_event_wr_fd = -1;
-    if (wr != rd) {
-        close(wr);
-    }
-    close(rd);
+    *rd_out = rd;
+    *wr_out = wr;
+    return true;
 }
 
 static void wake_event_drain(int fd) {
@@ -113,8 +121,7 @@ static void wake_event_drain(int fd) {
     }
 }
 
-void mp_hal_signal_event(void) {
-    int fd = wake_event_wr_fd;
+static void wake_fd_raise(int fd) {
     if (fd < 0) {
         return;
     }
@@ -127,25 +134,222 @@ void mp_hal_signal_event(void) {
     errno = errno_save;
 }
 
-int mp_hal_wake_event_wait_tv(struct timeval *tv) {
-    // Only the thread that runs scheduled callbacks may consume the event: one
-    // taken by another thread is one the thread that can act on it never sees.
-    // Other threads just wait out the timeout.
-    int fd = wake_event_fd;
-    if (fd < 0 || !mp_sched_thread_can_run_callbacks()) {
-        return select(0, NULL, NULL, NULL, tv);
+#if MICROPY_HAL_HAS_WAKE_OBJ
+
+// Append-only nodes can be walked from a signal handler and reused after thread exit.
+struct _mp_hal_wake_obj_t {
+    int rd_fd;
+    int wr_fd; // the same descriptor as rd_fd for an eventfd
+    bool claimed;
+    mp_hal_wake_obj_t *next;
+};
+
+// Release/acquire publishes each fully initialised node to signal handlers.
+static mp_hal_wake_obj_t *wake_obj_list_head;
+
+// Cache the claimed node for subsequent waits.
+static __thread mp_hal_wake_obj_t *tls_wake_obj;
+
+// A failed allocation uses this unlinked, backing-less object.
+static mp_hal_wake_obj_t wake_obj_degraded = {
+    .rd_fd = -1,
+    .wr_fd = -1,
+    .claimed = false,
+    .next = NULL,
+};
+
+#endif
+
+void mp_hal_wake_event_init(void) {
+    #if !MICROPY_HAL_HAS_WAKE_OBJ
+    // No shared descriptor is needed when each thread has its own.
+    if (!open_wake_fds(&wake_event_fd, &wake_event_wr_fd)) {
+        fprintf(stderr, "FATAL: cannot create wake event: %s\n", strerror(errno));
+        exit(1);
     }
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(fd, &rfds);
-    int ret = select(fd + 1, &rfds, NULL, NULL, tv);
-    if (ret > 0) {
-        wake_event_drain(fd);
-        errno = EINTR;
-        return -1;
+    #else
+    // Claim before user code can leave stale registrations for a reused fd.
+    if (mp_hal_wake_obj_this_thread() == &wake_obj_degraded) {
+        fprintf(stderr, "FATAL: cannot create wake event: %s\n", strerror(errno));
+        exit(1);
     }
-    return ret;
+    #endif
 }
+
+void mp_hal_wake_event_deinit(void) {
+    #if !MICROPY_HAL_HAS_WAKE_OBJ
+    // Cleared before closing, so a concurrent raise is dropped rather than
+    // written to a reused descriptor.
+    int rd = wake_event_fd;
+    int wr = wake_event_wr_fd;
+    wake_event_fd = -1;
+    wake_event_wr_fd = -1;
+    if (wr != rd) {
+        close(wr);
+    }
+    close(rd);
+    #else
+    // Nodes and descriptors remain available until process shutdown.
+    for (mp_hal_wake_obj_t *w = __atomic_load_n(&wake_obj_list_head, __ATOMIC_ACQUIRE); w != NULL; w = w->next) {
+        __atomic_store_n(&w->claimed, false, __ATOMIC_RELAXED);
+        int rd = w->rd_fd;
+        int wr = w->wr_fd;
+        w->rd_fd = -1;
+        w->wr_fd = -1;
+        if (wr != rd) {
+            close(wr);
+        }
+        close(rd);
+    }
+    #endif
+}
+
+void mp_hal_signal_event(void) {
+    #if MICROPY_HAL_HAS_WAKE_OBJ
+    // Wake every thread that may have queued work or a signal source.
+    mp_hal_wake_obj_signal_all();
+    #else
+    // A single-threaded build has only one consumer.
+    wake_fd_raise(wake_event_wr_fd);
+    #endif
+}
+
+#if MICROPY_HAL_HAS_WAKE_OBJ
+
+mp_hal_wake_obj_t *mp_hal_wake_obj_this_thread(void) {
+    if (tls_wake_obj != NULL) {
+        return tls_wake_obj;
+    }
+    // Serialise claims and releases; signal handlers read the list without this lock.
+    mp_uint_t atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    mp_hal_wake_obj_t *w = NULL;
+    for (mp_hal_wake_obj_t *n = __atomic_load_n(&wake_obj_list_head, __ATOMIC_ACQUIRE); n != NULL; n = n->next) {
+        if (!__atomic_load_n(&n->claimed, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&n->claimed, true, __ATOMIC_RELAXED);
+            w = n;
+            break;
+        }
+    }
+    if (w == NULL) {
+        // Reuse nodes after thread exit, keeping storage bounded by peak concurrency.
+        w = malloc(sizeof(mp_hal_wake_obj_t));
+        if (w == NULL || !open_wake_fds(&w->rd_fd, &w->wr_fd)) {
+            free(w);
+            MICROPY_END_ATOMIC_SECTION(atomic_state);
+            // Retry on the next wait; indefinite signal waits detect the missing fd.
+            return &wake_obj_degraded;
+        }
+        __atomic_store_n(&w->claimed, true, __ATOMIC_RELAXED);
+        w->next = __atomic_load_n(&wake_obj_list_head, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&wake_obj_list_head, w, __ATOMIC_RELEASE);
+    }
+    // Seed a wake to cover signals concurrent with the claim.
+    wake_fd_raise(w->wr_fd);
+    MICROPY_END_ATOMIC_SECTION(atomic_state);
+    tls_wake_obj = w;
+    return w;
+}
+
+void mp_hal_wake_obj_release_this_thread(void) {
+    if (tls_wake_obj == NULL) {
+        return;
+    }
+    mp_uint_t atomic_state = MICROPY_BEGIN_ATOMIC_SECTION();
+    __atomic_store_n(&tls_wake_obj->claimed, false, __ATOMIC_RELAXED);
+    MICROPY_END_ATOMIC_SECTION(atomic_state);
+    tls_wake_obj = NULL;
+}
+
+void mp_hal_wake_obj_drain(mp_hal_wake_obj_t *w) {
+    int fd = w->rd_fd;
+    if (fd >= 0) {
+        wake_event_drain(fd);
+    }
+}
+
+// The append-only list and atomic claimed flags permit signal-handler broadcasts.
+void mp_hal_wake_obj_signal_all(void) {
+    int errno_save = errno;
+    for (mp_hal_wake_obj_t *w = __atomic_load_n(&wake_obj_list_head, __ATOMIC_ACQUIRE); w != NULL; w = w->next) {
+        if (!__atomic_load_n(&w->claimed, __ATOMIC_RELAXED)) {
+            continue;
+        }
+        wake_fd_raise(w->wr_fd);
+    }
+    errno = errno_save;
+}
+
+#if MICROPY_HAL_WAKE_OBJ_HAS_POSIX_FD
+int mp_hal_wake_obj_posix_fd(mp_hal_wake_obj_t *w) {
+    // Re-read for the same reason mp_hal_wake_event_fd() does: a thread outliving
+    // mp_hal_wake_event_deinit() can reach this with no descriptor to give.
+    return w->rd_fd;
+}
+#endif
+
+#endif // MICROPY_HAL_HAS_WAKE_OBJ
+
+int mp_hal_wake_event_wait_tv(struct timeval *tv) {
+    // Only the thread entitled to run scheduled callbacks has a stake in a live wake
+    // source here: draining it is how that thread learns queued work exists, so nothing
+    // else may claim credit for the same raise. A sleeper never registers a poll entry,
+    // so no other thread's wait depends on this call being woken early either; reaching
+    // this point with no such entitlement, a thread falls through to the bare select()
+    // below and runs for its full duration regardless of an unrelated raise, even though
+    // that raise reaches every *claimed* wake object (mp_hal_wake_obj_signal_all());
+    // such a thread simply never claims one here.
+    int fd = -1;
+    if (mp_sched_thread_can_run_callbacks()) {
+        #if MICROPY_HAL_HAS_WAKE_OBJ
+        fd = mp_hal_wake_obj_this_thread()->rd_fd;
+        #else
+        // No per-thread objects on this build: the shared wake event is this process's only
+        // thread, so it is also that thread's only consumer.
+        fd = wake_event_fd;
+        #endif
+    }
+    if (fd >= 0) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        int ret = select(fd + 1, &rfds, NULL, NULL, tv);
+        if (ret > 0) {
+            wake_event_drain(fd);
+            errno = EINTR;
+            return -1;
+        }
+        return ret;
+    }
+    // Reached with no live wake source to wait on, either because this thread has no
+    // entitlement to one or because its claim could not be serviced and it holds the
+    // backing-less object. Waits out `tv` and cannot be woken early in either case.
+    //
+    // A caller passing NULL therefore waits forever. Every caller on this port passes a
+    // finite `tv`: MP_HAL_WAKE_EVENT_FOREVER reaches here only via
+    // mp_event_wait_indefinite(), which on unix is used by btstack rather than by
+    // time.sleep() or by select.poll(), the latter running its own poll() set and never
+    // reaching this function. That is a pre-existing property of the untimed wait rather
+    // than something the degraded object introduces, and it is fixed in the waiter.
+    return select(0, NULL, NULL, NULL, tv);
+}
+
+#if MICROPY_HAL_WAKE_EVENT_HAS_POSIX_FD
+// The shared event's descriptor, for a poll set to sleep on alongside its own entries.
+// Only where per-thread wake objects are unavailable: with them, extmod/modselect.c
+// injects this thread's own object instead and these have no caller.
+int mp_hal_wake_event_fd(void) {
+    // Re-read for the same reason the wait does: a thread outliving the main one
+    // can reach this after deinitialisation, when there is no descriptor to give.
+    return wake_event_fd;
+}
+
+void mp_hal_wake_event_drain(void) {
+    int fd = wake_event_fd;
+    if (fd >= 0) {
+        wake_event_drain(fd);
+    }
+}
+#endif
 
 void mp_hal_wake_event_wait_ms(mp_uint_t timeout_ms) {
     if (timeout_ms == MP_HAL_WAKE_EVENT_FOREVER) {
