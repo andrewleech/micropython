@@ -1,0 +1,27 @@
+['busy', 'main', 'reader', 'sleeper', 'trigger', 'worker']
+counts 5 4 6 2
+busy total True True
+busy max True
+sleeper short True
+sweeps True True
+wait True True
+dispatch True True True
+sweep max True
+wall True True
+records True 4
+times True
+task True
+busy True
+worker True
+poll True
+sweep True
+dispatch True
+wall True
+tasks True
+wait True
+other True
+reset [] [] {0} 0
+ring 4 True
+open wait True True True
+['(other)', 'gather', 'worker'] 2 6
+none []
