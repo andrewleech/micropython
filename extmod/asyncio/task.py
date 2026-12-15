@@ -6,6 +6,8 @@
 
 from . import core
 
+__all__ = ("TaskQueue", "PrioTaskQueue", "Task")
+
 
 # pairing-heap meld of 2 heaps; O(1)
 def ph_meld(h1, h2, /):
@@ -117,10 +119,45 @@ class TaskQueue:
         self.heap = ph_delete(self.heap, v)
 
 
+# One TaskQueue (ready and timed tasks, ordered by ph_key) per priority level.
+# peek/pop select the head of the most urgent level whose head is due, else the
+# head with the earliest deadline.  Each task is always in the heap of its own level.
+class PrioTaskQueue:
+    def __init__(self, /):
+        self.qs = (TaskQueue(), TaskQueue(), TaskQueue())
+
+    def peek(self, /):
+        now = core.ticks()
+        early = None
+        early_dt = 0
+        for q in self.qs:
+            h = q.heap
+            if h is not None:
+                dt = core.ticks_diff(h.ph_key, now)
+                if dt <= 0:
+                    return h
+                if early is None or dt < early_dt:
+                    early = h
+                    early_dt = dt
+        return early
+
+    def push(self, v, key=None, /):
+        self.qs[v.prio].push(v, key)
+
+    def pop(self, /):
+        return self.qs[self.peek().prio].pop()
+
+    def remove(self, v, /):
+        self.qs[v.prio].remove(v)
+
+
 # Task class representing a coroutine, can be waited on and cancelled.
 class Task:
-    def __init__(self, coro, globals=None, /):
+    def __init__(self, coro, globals=None, prio=1, /):
+        if not 0 <= prio <= 2:
+            raise ValueError("priority")
         self.coro = coro  # Coroutine of this Task
+        self.prio = prio  # Priority level: 0 high, 1 normal, 2 low
         self.data = None  # General data for queue it is waiting on
         self.state = True  # None, False, True, a callable, or a TaskQueue instance
         self.ph_key = 0  # Pairing heap

@@ -30,11 +30,14 @@ async def task_sleep(lock):
     lock.release()
 
 
-async def task_cancel(id, lock, to_cancel=None):
+async def task_cancel(id, lock, to_cancel=None, release=None):
     try:
         async with lock:
             print("task got", id)
-            await asyncio.sleep(0.1)
+            if release is None:
+                await asyncio.sleep(0.1)
+            else:
+                await release.wait()
         print("task release", id)
         if to_cancel:
             to_cancel[0].cancel()
@@ -85,14 +88,17 @@ async def main():
 
     # 3 tasks, the second and third being cancelled while waiting on the lock
     print("----")
-    t0 = asyncio.create_task(task_cancel(0, lock))
+    release = asyncio.Event()
+    t0 = asyncio.create_task(task_cancel(0, lock, release=release))
     t1 = asyncio.create_task(task_cancel(1, lock))
     t2 = asyncio.create_task(task_cancel(2, lock))
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0)
     t1.cancel()
-    await asyncio.sleep(0.1)
+    await t1
     t2.cancel()
-    await asyncio.sleep(0.1)
+    await t2
+    release.set()
+    await t0
     print(lock.locked())
 
 
