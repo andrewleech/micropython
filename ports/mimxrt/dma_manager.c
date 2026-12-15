@@ -57,7 +57,7 @@ int allocate_dma_channel(void) {
 
 // free_channel(n): Declare channel as free
 void free_dma_channel(int n) {
-    if (n >= 0 && n <= ARRAY_SIZE(channel_list)) {
+    if (n >= 0 && n < ARRAY_SIZE(channel_list)) {
         channel_list[n] = false;
     }
 }
