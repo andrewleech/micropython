@@ -1,0 +1,14 @@
+blocking scan
+poll idle
+start, poll, liveness
+second start refused
+write forms
+read forms
+non-blocking refusals
+address NACK flush
+address NACK next call
+irq once per completion
+gc stress
+deinit in flight
+constructor in flight
+blocking mode restored

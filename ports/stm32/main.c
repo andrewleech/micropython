@@ -623,6 +623,9 @@ soft_reset:
     #if MICROPY_HW_ENABLE_EVENT_SOURCE
     mp_hal_event_reset();
     #endif
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+    mp_machine_spi_nb_set_shutdown(false);
+    #endif
 
     // Initialise low-level sub-systems.  Here we need to very basic things like
     // zeroing out memory and resetting any of the sub-systems.  Following this
@@ -757,6 +760,9 @@ soft_reset_exit:
     // soft reset
 
     MICROPY_BOARD_START_SOFT_RESET(&state);
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+    mp_machine_spi_nb_set_shutdown(true);
+    #endif
 
     #if MICROPY_HW_ENABLE_STORAGE
     if (state.log_soft_reset) {
@@ -784,6 +790,9 @@ soft_reset_exit:
     soft_timer_deinit();
     timer_deinit();
     uart_deinit_all();
+    #if MICROPY_PY_MACHINE_I2S && MICROPY_PY_MACHINE_SPI_NONBLOCKING
+    machine_i2s_deinit_all();
+    #endif
     spi_deinit_all();
     #if MICROPY_PY_PYB_LEGACY && MICROPY_HW_ENABLE_HW_I2C
     pyb_i2c_deinit_all();
@@ -809,6 +818,9 @@ soft_reset_exit:
 
     #if MICROPY_PY_THREAD
     pyb_thread_deinit();
+    #endif
+    #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && MICROPY_PY_MACHINE_SPI
+    spi_nb_abort_all();
     #endif
 
     #if defined(MICROPY_HW_UART_REPL)

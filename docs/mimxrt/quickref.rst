@@ -318,6 +318,12 @@ In that case, cs has to be set by the script. Clearing that assignment requires 
 If the SPI ID is omitted, SPI(0) is selected. Then, the keyword
 option for baudrate must be used to change it from the default value.
 
+Non-blocking hardware SPI is available when the port is built with
+``MICROPY_PY_MACHINE_SPI_NONBLOCKING=1`` and the board defines DMA request
+sources for SPI.  The eDMA backend supports 8-, 16- and 32-bit frames and
+shares DMA channels with I2S.  See :ref:`machine.SPI <machine.SPI>` for the
+non-blocking methods and buffer lifetime requirements.
+
 Notes:
 
 1. Even if the highest reliable baud rate at the moment is about 30 Mhz,
@@ -365,6 +371,11 @@ has the same methods as software SPI above::
 
 If the I2C ID is omitted, I2C(0) is selected. Then, the keyword
 option for freq must be used to change the freq from the default value.
+
+Non-blocking hardware I2C is available when the port is built with
+``MICROPY_PY_MACHINE_I2C_NONBLOCKING=1``.  A transfer longer than 65535 bytes,
+or a memory read with a 10-bit address, raises ``OSError(EINVAL)``.
+See :ref:`machine.I2C <machine.I2C>`.
 
 I2S bus
 -------

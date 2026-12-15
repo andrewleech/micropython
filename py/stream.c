@@ -94,6 +94,10 @@ mp_off_t mp_stream_seek(mp_obj_t stream, mp_off_t offset, int whence, int *errco
     return seek_s.offset;
 }
 
+// Protocol slots are not necessarily stream tables. SPI tables embed
+// mp_stream_p_t first, so this cast is valid for SPI types. Other protocols,
+// including I2C, pins, VFS and some network interfaces, do not necessarily
+// have a compatible layout and cannot safely be checked here.
 const mp_stream_p_t *mp_get_stream_raise(mp_obj_t self_in, int flags) {
     const mp_obj_type_t *type = mp_obj_get_type(self_in);
     if (MP_OBJ_TYPE_HAS_SLOT(type, protocol)) {

@@ -67,6 +67,12 @@ extern void machine_encoder_deinit_all(void);
 #if MICROPY_PY_MACHINE_CAN
 void machine_can_deinit_all(void);
 #endif
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING && defined(DMA_REQ_SRC_RX) && defined(DMA_REQ_SRC_TX)
+void machine_spi_deinit_all(void);
+#endif
+#if MICROPY_PY_MACHINE_I2C_NONBLOCKING && MICROPY_PY_SELECT_EVENT_SOURCE
+void machine_i2c_nb_event_source_reset(void);
+#endif
 
 
 void board_init(void);
@@ -130,6 +136,9 @@ int main(void) {
         gc_init(&_gc_heap_start, &_gc_heap_end);
         #endif
         mp_init();
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+        mp_machine_spi_nb_set_shutdown(false);
+        #endif
 
         #if MICROPY_PY_NETWORK
         mod_network_init();
@@ -186,6 +195,15 @@ int main(void) {
 
     soft_reset_exit:
         mp_printf(MP_PYTHON_PRINTER, "MPY: soft reboot\n");
+        #if MICROPY_PY_MACHINE_SPI_NONBLOCKING && defined(DMA_REQ_SRC_RX) && defined(DMA_REQ_SRC_TX)
+        machine_spi_deinit_all();
+        #endif
+        #if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+        mp_machine_i2c_nb_soft_reset();
+        #if MICROPY_PY_SELECT_EVENT_SOURCE
+        machine_i2c_nb_event_source_reset();
+        #endif
+        #endif
         #if MICROPY_PY_MACHINE_CAN
         machine_can_deinit_all();
         #endif

@@ -38,15 +38,37 @@ The UART instance will be created using:
 
 ### SPI tests
 
-SPI tests require one or more SPI instances.  They don't require any connections.
-The variables are:
+Standalone SPI tests require one or more SPI instances without connections.
+SPI loopback tests require MOSI connected to MISO. The variables are:
 
     spi_standalone_args_list: list[tuple]
+    spi_loopback_args: tuple
+    spi_loopback_kwargs: dict
 
 SPI instances will be created using:
 
     for spi_args in spi_standalone_args_list:
         machine.SPI(*spi_args)
+
+Loopback tests create the SPI instance using:
+
+    machine.SPI(*spi_loopback_args, **spi_loopback_kwargs)
+
+For SEEED_ARCH_MIX, connect J4_14 (SPI0 MOSI, LPSPI3 SDO) to J4_13
+(SPI0 MISO, LPSPI3 SDI).
+
+### Non-blocking I2C tests
+
+Connect a hardware I2C controller to a second bus that supports `machine.I2CTarget`.
+The target uses a 256-byte memory buffer. The wiring variables are:
+
+    i2c_nonblocking_controller_args: tuple
+    i2c_nonblocking_controller_kwargs: dict
+    i2c_nonblocking_target_args: tuple
+    i2c_nonblocking_target_kwargs: dict
+    i2c_nonblocking_pins: tuple
+
+The last tuple contains the controller SCL and SDA pins for bus recovery.
 
 ### PWM tests
 

@@ -29,6 +29,10 @@
 #include "irq.h"
 #include "led.h"
 #include "storage.h"
+#if MICROPY_PY_MACHINE_SPI && MICROPY_PY_MACHINE_SPI_NONBLOCKING
+#include "py/nlr.h"
+#include "spi.h"
+#endif
 
 #if MICROPY_HW_ENABLE_STORAGE
 
@@ -44,11 +48,31 @@
 
 int32_t spi_bdev_ioctl(spi_bdev_t *bdev, uint32_t op, uint32_t arg) {
     switch (op) {
-        case BDEV_IOCTL_INIT:
+        case BDEV_IOCTL_INIT: {
             bdev->spiflash.config = (const mp_spiflash_config_t *)arg;
-            mp_spiflash_init(&bdev->spiflash);
+            #if MICROPY_PY_MACHINE_SPI && MICROPY_PY_MACHINE_SPI_NONBLOCKING
+            if (bdev->spiflash.config->bus_kind == MP_SPIFLASH_BUS_SPI
+                && bdev->spiflash.config->bus.u_spi.proto == &spi_proto) {
+                const spi_proto_cfg_t *spi = bdev->spiflash.config->bus.u_spi.data;
+                mp_obj_t id = MP_OBJ_NEW_SMALL_INT(spi->spi - spi_obj + 1);
+                spi_system_user_reserve(id);
+                nlr_buf_t nlr;
+                if (nlr_push(&nlr) == 0) {
+                    mp_spiflash_init(&bdev->spiflash);
+                    nlr_pop();
+                    spi_system_user_commit(id);
+                } else {
+                    spi_system_user_cancel(id);
+                    nlr_jump(nlr.ret_val);
+                }
+            } else
+            #endif
+            {
+                mp_spiflash_init(&bdev->spiflash);
+            }
             bdev->flash_tick_counter_last_write = 0;
             return 0;
+        }
 
         case BDEV_IOCTL_IRQ_HANDLER: {
             int ret = 0;

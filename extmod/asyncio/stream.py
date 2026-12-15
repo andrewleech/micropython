@@ -35,8 +35,11 @@ class Stream:
 
     # async
     def readinto(self, buf, /):
-        yield core._io_queue.queue_read(self.s)
-        return self.s.readinto(buf)
+        while True:
+            yield core._io_queue.queue_read(self.s)
+            n = self.s.readinto(buf)
+            if n is not None:
+                return n
 
     # async
     def readexactly(self, n, /):

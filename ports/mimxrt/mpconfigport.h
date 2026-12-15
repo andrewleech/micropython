@@ -156,6 +156,12 @@ uint32_t trng_random_u32(void);
 #define MICROPY_PY_MACHINE_SOFTI2C          (1)
 #define MICROPY_PY_MACHINE_SPI              (1)
 #define MICROPY_PY_MACHINE_SOFTSPI          (1)
+#if MICROPY_PY_MACHINE_SPI_NONBLOCKING
+#define MICROPY_HW_MAX_SPI                  (8)
+#endif
+#if MICROPY_PY_MACHINE_I2C_NONBLOCKING
+#define MICROPY_HW_MAX_I2C                  (FSL_FEATURE_SOC_LPI2C_COUNT)
+#endif
 #define MICROPY_PY_MACHINE_TIMER            (1)
 #define MICROPY_PY_MACHINE_WDT              (1)
 #define MICROPY_PY_MACHINE_WDT_INCLUDEFILE  "ports/mimxrt/machine_wdt.c"
