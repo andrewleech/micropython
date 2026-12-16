@@ -1,0 +1,7 @@
+--- instance0 ---
+device done
+--- instance1 ---
+central_start
+DEVICE_VAL 42
+central got dev:ping
+central_done

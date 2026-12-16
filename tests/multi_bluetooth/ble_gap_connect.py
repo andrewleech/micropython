@@ -86,3 +86,24 @@ def instance1():
 ble = bluetooth.BLE()
 ble.active(1)
 ble.irq(irq)
+
+
+# Host-side central role (bleak on this Linux host). Mirrors instance1()'s
+# output so the same .exp validates either central. Requires a .exp file when
+# run with -t host, since the cpython/unix truth instances cannot run bleak.
+def host_instance():
+    multitest.next()
+    try:
+        addr = bdaddr_to_bleak(BDADDR)
+
+        # Connect to peripheral and then disconnect.
+        multitest.print("gap_connect")
+        ble.connect_sync(addr)
+        multitest.print("gap_disconnect:", ble.disconnect_sync())
+
+        # Connect to peripheral and then let the peripheral disconnect us.
+        multitest.print("gap_connect")
+        ble.connect_sync(addr)
+        ble.wait_disconnected_sync(timeout=TIMEOUT_MS / 1000.0)
+    finally:
+        ble.disconnect_sync()

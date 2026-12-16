@@ -159,7 +159,7 @@ class PyInstance:
     def run_file(self, filename, prepend="", append=""):
         return self.run_script(self.prepare_script_from_file(filename, prepend, append))
 
-    def start_file(self, filename, prepend="", append=""):
+    def start_file(self, filename, prepend="", append="", injected_globals=""):
         return self.start_script(self.prepare_script_from_file(filename, prepend, append))
 
 
@@ -304,6 +304,77 @@ class PyInstancePyboard(PyInstance):
         return decode(out), decode(err)
 
 
+class PyInstanceBleakHost(PyInstance):
+    # Runs the host side of a multitest on this Linux host via the bridge in
+    # tests/multi_bluetooth/host_bridge.py (bleak/BlueZ). The test file must
+    # define host_instance(); the device side runs unchanged in the other slot.
+    def __init__(self, test_dir, address=None):
+        self.bridge = os.path.join(test_dir, "multi_bluetooth", "host_bridge.py")
+        self.python = sys.executable
+        self.address = address
+        self.popen = None
+        self.finished = True
+
+    def __str__(self):
+        return "bleak-host"
+
+    def close(self):
+        if self.popen and self.popen.poll() is None:
+            self.popen.terminate()
+
+    def start_script(self, script):
+        raise NotImplementedError("use start_file")
+
+    def start_file(self, filename, prepend="", append="", injected_globals=""):
+        filename = os.path.abspath(filename)
+        argv = [self.python, self.bridge, filename]
+        if self.address:
+            argv.append(self.address)
+        self.popen = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=os.path.dirname(filename) or ".",
+        )
+        # Deliver the globals the device instances emitted before the barrier
+        # (e.g. BDADDR) so host_instance() can use them.
+        self.popen.stdin.write(("@GLOBALS\n" + injected_globals + "@ENDGLOBALS\n").encode())
+        self.popen.stdin.flush()
+        self.finished = False
+
+    def stop(self):
+        if self.popen and self.popen.poll() is None:
+            self.popen.terminate()
+
+    def readline(self):
+        if self.finished:
+            return None, None
+        sel = select.select([self.popen.stdout.raw], [], [], 0.001)
+        if not sel[0]:
+            self.finished = self.popen.poll() is not None
+            return None, None
+        out = self.popen.stdout.raw.readline()
+        if out == b"":
+            self.finished = self.popen.poll() is not None
+            return None, None
+        return decode(out.rstrip()), None
+
+    def write(self, data):
+        self.popen.stdin.write(data)
+        self.popen.stdin.flush()
+
+    def is_finished(self):
+        return self.finished
+
+    def wait_finished(self):
+        if self.popen is None:
+            return "", ""
+        self.popen.wait()
+        err = decode(self.popen.stderr.read())
+        return "", err
+
+
 def prepare_test_file_list(test_files):
     test_files2 = []
     for test_file in sorted(test_files):
@@ -348,7 +419,7 @@ def run_test_on_instances(test_file, num_instances, instances):
     for idx in range(num_instances):
         append_code = APPEND_CODE_TEMPLATE.format(injected_globals, idx)
         instance = instances[idx]
-        instance.start_file(test_file, append=append_code)
+        instance.start_file(test_file, append=append_code, injected_globals=injected_globals)
         last_read_time = time.time()
         while True:
             if instance.is_finished():
@@ -414,7 +485,9 @@ def run_test_on_instances(test_file, num_instances, instances):
                                     )
                                 )
                             append_code = APPEND_CODE_TEMPLATE.format(injected_globals, resume[8:])
-                            instance.start_file(test_file, append=append_code)
+                            instance.start_file(
+                                test_file, append=append_code, injected_globals=injected_globals
+                            )
                             last_read_time[idx] = time.time()
 
                     if out.startswith("BROADCAST "):
@@ -515,6 +588,13 @@ def run_tests(test_files, instances_truth, instances_test):
             if os.path.isfile(test_file_expected):
                 with open(test_file_expected) as f:
                     output_truth = f.read()
+            elif any(isinstance(i, PyInstanceBleakHost) for i in instances_test):
+                # A host instance runs bleak on this machine; the cpython/unix
+                # truth instances cannot reproduce it, so a .exp file is
+                # required for host tests.
+                print("skip (host test requires a .exp file)")
+                test_results.append((test_file, "skip", ""))
+                continue
             else:
                 # Run test on truth instances to get expected output
                 _, _, output_truth, _ = run_test_on_instances(
@@ -617,6 +697,11 @@ def main():
             instances_test.append(PyInstanceSubProcess([MICROPYTHON], env))
         elif cmd == "cpython":
             instances_test.append(PyInstanceSubProcess([CPYTHON3], env))
+        elif cmd == "host":
+            instances_test.append(PyInstanceBleakHost(test_dir))
+        elif cmd.startswith("host:"):
+            # host:<address> connects the host central to a known peripheral.
+            instances_test.append(PyInstanceBleakHost(test_dir, address=cmd[5:]))
         elif cmd == "webassembly" or cmd.startswith("execpty:"):
             print("unsupported instance string: {}".format(cmd), file=sys.stderr)
             sys.exit(2)
