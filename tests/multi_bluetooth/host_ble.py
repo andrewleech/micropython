@@ -144,6 +144,33 @@ class HostBle:
         # bodies that call ble.active(1)/ble.active(0) still run.
         pass
 
+    async def scan(self, duration_s, filter_address=None):
+        # Active scan for duration_s. Returns a list of
+        # (addr_type, addr_bytes, adv_type, rssi, adv_data) tuples matching the
+        # device-side _IRQ_SCAN_RESULT data layout, so a host_instance() can
+        # reuse the device-side scan-result handling. filter_address narrows to
+        # one peripheral as a colon-string MAC; None scans everything.
+        if BleakScanner is None:
+            raise HostTestError("bleak is not installed")
+        results = []
+
+        def on_detection(device, adv):
+            addr_bytes = bytes(int(b, 16) for b in device.address.split(":"))
+            # Device-side reports the MAC big-endian; bleak gives the same BE
+            # string, so no byte reversal is needed. addr_type 1 = random, which
+            # is what the MicroPython peripheral uses.
+            results.append((1, addr_bytes, 0, adv.rssi, adv.service_data or {}))
+
+        scanner = BleakScanner(detection_callback=on_detection, scanning_mode="active")
+        await scanner.start()
+        await asyncio.sleep(duration_s)
+        await scanner.stop()
+        if filter_address is not None:
+            results = [
+                r for r in results if ":".join("{:02X}".format(b) for b in r[1]) == filter_address
+            ]
+        return results
+
     async def wait_for_address(self, address, timeout=15.0):
         # Block until the peripheral is visible again. After a disconnect the
         # peripheral needs a few seconds to resume advertising, so a bare

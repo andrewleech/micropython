@@ -221,6 +221,73 @@ def instance1():
         ble.active(0)
 
 
+# Host-side central role (bleak on this Linux host). Mirrors instance1()'s
+# output so the same .exp validates either central.
+def host_instance():
+    SERVICE_UUID_STR = "a5a5a5a5-ffff-9999-1111-5a5a5a5a5a5a"
+    CHAR_UUID_STR = "00000000-1111-2222-3333-444444444444"
+
+    multitest.next()
+    try:
+        addr = bdaddr_to_bleak(BDADDR)
+        multitest.wait("peripheral:adv")
+
+        # Connect to peripheral.
+        multitest.print("gap_connect")
+        ble.connect_sync(addr)
+        multitest.print("_IRQ_PERIPHERAL_CONNECT")
+
+        # Discover characteristics.
+        ble.discover_characteristic_sync(SERVICE_UUID_STR, CHAR_UUID_STR)
+        multitest.print(
+            "_IRQ_GATTC_CHARACTERISTIC_RESULT UUID('00000000-1111-2222-3333-444444444444')"
+        )
+        multitest.print("_IRQ_GATTC_CHARACTERISTIC_DONE")
+        ble.start_notify_sync()
+
+        # Issue read of characteristic, should get initial value.
+        multitest.print("gattc_read")
+        multitest.print("_IRQ_GATTC_READ_RESULT", repr(ble.read_sync()))
+        multitest.print("_IRQ_GATTC_READ_DONE 0")
+
+        # A: write triggers a notification.
+        multitest.print("gattc_write")
+        ble.write_sync(b"central0", response=True)
+        multitest.print("_IRQ_GATTC_WRITE_DONE 0")
+        multitest.print("_IRQ_GATTC_NOTIFY", repr(ble.wait_notify_sync()))
+        multitest.print("gattc_read")
+        multitest.print("_IRQ_GATTC_READ_RESULT", repr(ble.read_sync()))
+        multitest.print("_IRQ_GATTC_READ_DONE 0")
+
+        # B: write triggers a value-included notification.
+        multitest.print("gattc_write")
+        ble.write_sync(b"central1", response=True)
+        multitest.print("_IRQ_GATTC_WRITE_DONE 0")
+        multitest.print("_IRQ_GATTC_NOTIFY", repr(ble.wait_notify_sync()))
+        multitest.print("gattc_read")
+        multitest.print("_IRQ_GATTC_READ_RESULT", repr(ble.read_sync()))
+        multitest.print("_IRQ_GATTC_READ_DONE 0")
+
+        # C: write triggers an indication (arrives as a notification on bleak).
+        multitest.print("gattc_write")
+        ble.write_sync(b"central2", response=True)
+        multitest.print("_IRQ_GATTC_WRITE_DONE 0")
+        multitest.print("_IRQ_GATTC_NOTIFY", repr(ble.wait_notify_sync()))
+        multitest.print("gattc_read")
+        multitest.print("_IRQ_GATTC_READ_RESULT", repr(ble.read_sync()))
+        multitest.print("_IRQ_GATTC_READ_DONE 0")
+
+        # D: write-without-response triggers another notification.
+        ble.write_sync(b"central3", response=False)
+        multitest.print("_IRQ_GATTC_NOTIFY", repr(ble.wait_notify_sync()))
+
+        # Disconnect from peripheral.
+        multitest.print("gap_disconnect:", ble.disconnect_sync())
+        multitest.print("_IRQ_PERIPHERAL_DISCONNECT")
+    finally:
+        ble.disconnect_sync()
+
+
 ble = bluetooth.BLE()
 ble.active(1)
 ble.irq(irq)

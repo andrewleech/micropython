@@ -45,6 +45,12 @@ class SyncBle:
     def connect_sync(self, address, timeout=10.0):
         return self._run(self.connect(address, timeout))
 
+    async def scan(self, duration_s, filter_address=None):
+        return await self._ble.scan(duration_s, filter_address=filter_address)
+
+    def scan_sync(self, duration_s, filter_address=None):
+        return self._run(self.scan(duration_s, filter_address))
+
     async def discover_characteristic(self, service_uuid, char_uuid):
         return await self._ble.discover_characteristic(service_uuid, char_uuid)
 

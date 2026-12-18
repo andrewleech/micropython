@@ -100,6 +100,39 @@ def instance1():
         ble.active(0)
 
 
+# Host-side central role (bleak on this Linux host). Mirrors instance1()'s
+# output so the same .exp validates either central.
+def host_instance():
+    multitest.next()
+    try:
+        addr = bdaddr_to_bleak(BDADDR)
+
+        # Connect to peripheral.
+        multitest.print("gap_connect")
+        ble.connect_sync(addr)
+        multitest.print("_IRQ_PERIPHERAL_CONNECT")
+
+        # Disconnect.
+        multitest.print("gap_disconnect:", ble.disconnect_sync())
+        multitest.print("_IRQ_PERIPHERAL_DISCONNECT")
+
+        # Immediately attempt to scan. This is the regression case: if pending
+        # connection cleanup work items aren't drained, this fails with EPERM.
+        multitest.print("gap_scan_start")
+        results = ble.scan_sync(2.0, filter_address=addr)
+        multitest.print("scan_result_received" if results else "scan_no_results")
+        multitest.print("scan_done")
+
+        # Connect again to verify full recovery.
+        multitest.print("gap_connect")
+        ble.connect_sync(addr)
+        multitest.print("_IRQ_PERIPHERAL_CONNECT")
+        multitest.print("gap_disconnect:", ble.disconnect_sync())
+        multitest.print("_IRQ_PERIPHERAL_DISCONNECT")
+    finally:
+        ble.disconnect_sync()
+
+
 ble = bluetooth.BLE()
 ble.active(1)
 ble.irq(irq)
