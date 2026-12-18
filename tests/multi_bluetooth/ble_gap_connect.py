@@ -53,8 +53,12 @@ def instance0():
         print("gap_advertise")
         ble.gap_advertise(20_000, b"\x02\x01\x06\x04\xffMPY")
 
-        # Wait for central to connect, then disconnect it.
+        # Wait for central to connect, then disconnect it. Give the central a
+        # moment to complete connection establishment first: a peripheral that
+        # disconnects within a few milliseconds of the connect event can leave a
+        # host central's stack mid-setup (its connect() then hangs).
         conn_handle = wait_for_event(_IRQ_CENTRAL_CONNECT, TIMEOUT_MS)
+        time.sleep_ms(800)
         print("gap_disconnect:", ble.gap_disconnect(conn_handle))
         wait_for_event(_IRQ_CENTRAL_DISCONNECT, TIMEOUT_MS)
     finally:
@@ -96,14 +100,20 @@ def host_instance():
     try:
         addr = bdaddr_to_bleak(BDADDR)
 
-        # Connect to peripheral and then disconnect.
+        # Connect to peripheral and then disconnect. Mirrors instance1(): the
+        # central-initiated connect fires _IRQ_PERIPHERAL_CONNECT, and the
+        # local gap_disconnect() tears it down firing _IRQ_PERIPHERAL_DISCONNECT.
         multitest.print("gap_connect")
         ble.connect_sync(addr)
+        multitest.print("_IRQ_PERIPHERAL_CONNECT")
         multitest.print("gap_disconnect:", ble.disconnect_sync())
+        multitest.print("_IRQ_PERIPHERAL_DISCONNECT")
 
         # Connect to peripheral and then let the peripheral disconnect us.
         multitest.print("gap_connect")
         ble.connect_sync(addr)
-        ble.wait_disconnected_sync(timeout=TIMEOUT_MS / 1000.0)
+        multitest.print("_IRQ_PERIPHERAL_CONNECT")
+        ble.wait_disconnected_sync(timeout=4.0)
+        multitest.print("_IRQ_PERIPHERAL_DISCONNECT")
     finally:
         ble.disconnect_sync()

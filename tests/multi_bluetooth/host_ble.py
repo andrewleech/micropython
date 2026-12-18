@@ -24,9 +24,10 @@ import socket
 import sys
 
 try:
-    from bleak import BleakClient
+    from bleak import BleakClient, BleakScanner
 except ImportError:
     BleakClient = None
+    BleakScanner = None
 
 
 class HostTestError(Exception):
@@ -143,24 +144,51 @@ class HostBle:
         # bodies that call ble.active(1)/ble.active(0) still run.
         pass
 
+    async def wait_for_address(self, address, timeout=15.0):
+        # Block until the peripheral is visible again. After a disconnect the
+        # peripheral needs a few seconds to resume advertising, so a bare
+        # BleakClient.connect() can race that and raise BleakDeviceNotFoundError.
+        if BleakScanner is None:
+            return
+        dev = await BleakScanner.find_device_by_address(address, timeout=timeout)
+        if dev is None:
+            raise HostTestError("peripheral {} not visible within {}s".format(address, timeout))
+
     async def connect(self, address, timeout=10.0):
         if BleakClient is None:
             raise HostTestError("bleak is not installed")
         if self.fixed_address:
             address = self.fixed_address
+        await self.wait_for_address(address)
         self._client = BleakClient(address, timeout=timeout)
         self._disconnected.clear()
-        await self._client.connect()
-        # Watch for the peer disconnecting us, mirroring the device-side
-        # _IRQ_PERIPHERAL_DISCONNECT event.
         self._client.disconnected_callback = self._on_disconnected
+        await self._client.connect()
         return self._client
 
     def _on_disconnected(self, client):
         self._disconnected.set()
 
     async def wait_disconnected(self, timeout=10.0):
-        await asyncio.wait_for(self._disconnected.wait(), timeout=timeout)
+        # bleak's disconnected_callback can miss a fast peer-initiated
+        # disconnect (the callback never fires even though is_connected goes
+        # False), so poll the client state as well as waiting on the event.
+        deadline = asyncio.get_event_loop().time() + timeout
+        while True:
+            if self._disconnected.is_set():
+                return
+            if self._client is not None and not self._client.is_connected:
+                self._disconnected.set()
+                return
+            remaining = deadline - asyncio.get_event_loop().time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError()
+            try:
+                # Wake periodically to re-check is_connected even if the
+                # callback never fires.
+                await asyncio.wait_for(self._disconnected.wait(), timeout=min(remaining, 0.2))
+            except asyncio.TimeoutError:
+                pass
 
     async def discover_characteristic(self, service_uuid, char_uuid):
         for service in self._client.services:
@@ -192,9 +220,14 @@ class HostBle:
         return await asyncio.wait_for(self._notify_data.get(), timeout=timeout)
 
     async def disconnect(self):
+        # Return True when a live connection was torn down, mirroring the
+        # device-side gap_disconnect() return value the .exp files expect.
         if self._client is not None and self._client.is_connected:
             await self._client.disconnect()
+            self._client = None
+            return True
         self._client = None
+        return False
 
     @property
     def mtu(self):
