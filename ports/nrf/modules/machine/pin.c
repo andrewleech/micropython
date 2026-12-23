@@ -45,7 +45,7 @@ static const nrfx_gpiote_t gpiote_inst = NRFX_GPIOTE_INSTANCE(1);
 static const nrfx_gpiote_t gpiote_inst = NRFX_GPIOTE_INSTANCE(0);
 #endif
 
-#if defined(NRF52840_XXAA)
+#if defined(NRF52840_XXAA) || defined(NRF5340_XXAA)
 #define NUM_OF_PINS 48
 #else
 #define NUM_OF_PINS 32
