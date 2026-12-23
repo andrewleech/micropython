@@ -241,6 +241,7 @@ SRC_NRFX += $(addprefix lib/nrfx/drivers/src/,\
 	nrfx_nvmc.c \
 	nrfx_power.c \
 	nrfx_clock.c \
+	nrfx_usbreg.c \
 	)
 
 SRC_NRFX += \
@@ -262,7 +263,7 @@ SRC_C += \
 	drivers/bluetooth/ble_uart.c \
 	$(wildcard $(BOARD_DIR)/*.c) \
 
-ifeq ($(MCU_SUB_VARIANT), nrf52840)
+ifneq ($(filter $(MCU_SUB_VARIANT), nrf52840 nrf5340),)
 # Add support for USB using TinyUSB.
 
 INC += -I../../lib/tinyusb/src

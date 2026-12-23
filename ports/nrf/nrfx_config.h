@@ -70,6 +70,13 @@
 #define NRFX_SYSTICK_ENABLED 1
 #endif
 
+#if defined(NRF5340_XXAA)
+// USB power events come from the USBREGULATOR peripheral. TinyUSB needs the
+// clock driver headers.
+#define NRFX_CLOCK_ENABLED 1
+#define NRFX_USBREG_ENABLED 1
+#endif
+
 #define NRFX_GPIOTE_ENABLED 1
 #if !defined(NRF9160_XXAA)
 #define NRFX_GPIOTE0_ENABLED 1
