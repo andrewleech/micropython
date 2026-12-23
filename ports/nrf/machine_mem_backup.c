@@ -31,9 +31,15 @@
 
 // GPREGRET/GPREGRET2 retain only bits [7:0] (POWER_GPREGRET_GPREGRET_Msk = 0xFF).
 // UF2/Adafruit bootloaders may overwrite region 0 on entry. nRF51 has no GPREGRET2.
+// nRF5340 has them as GPREGRET[0] and GPREGRET[1].
 static const mp_obj_array_t machine_mem_backup_regions[] = {
+    #if defined(NRF5340_XXAA)
+    BACKUP_MV('B', 1, (void *)&NRF_POWER->GPREGRET[0]),
+    BACKUP_MV('B', 1, (void *)&NRF_POWER->GPREGRET[1]),
+    #else
     BACKUP_MV('B', 1, (void *)&NRF_POWER->GPREGRET),
     #if !defined(NRF51)
     BACKUP_MV('B', 1, (void *)&NRF_POWER->GPREGRET2),
+    #endif
     #endif
 };
