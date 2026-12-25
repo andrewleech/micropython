@@ -31,6 +31,7 @@
 #include "py/mperrno.h"
 #include "extmod/vfs.h"
 #include "modrp2.h"
+#include "mp_usbd.h"
 #include "hardware/flash.h"
 #include "pico/binary_info.h"
 #ifdef PICO_RP2350
@@ -253,6 +254,19 @@ static mp_int_t rp2_flash_get_buffer(mp_obj_t self_in, mp_buffer_info_t *bufinfo
     }
 }
 
+// Service USB during flash access. Don't use mp_handle_pending() here, a scheduled
+// callback could re-enter the filesystem that called the flash functions.
+static void rp2_flash_poll_usb(void) {
+    #if MICROPY_HW_ENABLE_USBDEV
+    #if MICROPY_PY_THREAD
+    if (!mp_thread_is_main_thread()) {
+        return;
+    }
+    #endif
+    mp_usbd_task_callback(NULL);
+    #endif
+}
+
 static mp_obj_t rp2_flash_readblocks(size_t n_args, const mp_obj_t *args) {
     rp2_flash_obj_t *self = MP_OBJ_TO_PTR(args[0]);
     uint32_t offset = mp_obj_get_int(args[1]) * BLOCK_SIZE_BYTES;
@@ -262,10 +276,7 @@ static mp_obj_t rp2_flash_readblocks(size_t n_args, const mp_obj_t *args) {
         offset += mp_obj_get_int(args[3]);
     }
     memcpy(bufinfo.buf, (void *)(XIP_BASE + self->flash_base + offset), bufinfo.len);
-    // mp_event_handle_nowait() is called here to avoid a fail in registering
-    // USB at boot time, if the board is busy loading files or scanning the file
-    // system. mp_event_handle_nowait() will call the TinyUSB task if needed.
-    mp_event_handle_nowait();
+    rp2_flash_poll_usb();
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(rp2_flash_readblocks_obj, 3, 4, rp2_flash_readblocks);
@@ -279,7 +290,7 @@ static mp_obj_t rp2_flash_writeblocks(size_t n_args, const mp_obj_t *args) {
         mp_uint_t atomic_state = begin_critical_flash_section();
         flash_range_erase(self->flash_base + offset, bufinfo.len);
         end_critical_flash_section(atomic_state);
-        mp_handle_pending(MP_HANDLE_PENDING_CALLBACKS_ONLY);
+        rp2_flash_poll_usb();
         // TODO check return value
     } else {
         offset += mp_obj_get_int(args[3]);
@@ -315,12 +326,12 @@ static mp_obj_t rp2_flash_writeblocks(size_t n_args, const mp_obj_t *args) {
                 break;
             }
             bytes_left -= COPY_BUFFER_SIZE_BYTES;
-            mp_handle_pending(MP_HANDLE_PENDING_CALLBACKS_ONLY);
+            rp2_flash_poll_usb();
         }
     }
     #endif
 
-    mp_event_handle_nowait();
+    rp2_flash_poll_usb();
     // TODO check return value
     return mp_const_none;
 }
