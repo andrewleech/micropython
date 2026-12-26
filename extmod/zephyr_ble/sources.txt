@@ -1,0 +1,58 @@
+Sources for all builds, relative to the top directory. zephyr_ble.mk and zephyr_ble.cmake
+read the lines that end with .c from this file.
+
+The binding and the parts that Zephyr gets from its own services.
+extmod/zephyr_ble/modbluetooth_zephyr.c
+extmod/zephyr_ble/poll.c
+extmod/zephyr_ble/gatt_alloc.c
+extmod/zephyr_ble/h4.c
+
+Zephyr's kernel on MicroPython's scheduler.
+extmod/zephyr_ble/kernel/sched.c
+extmod/zephyr_ble/kernel/work.c
+lib/zephyr/kernel/condvar.c
+lib/zephyr/kernel/mem_slab.c
+lib/zephyr/kernel/mutex.c
+lib/zephyr/kernel/queue.c
+lib/zephyr/kernel/sem.c
+lib/zephyr/kernel/timeout.c
+lib/zephyr/subsys/debug/zassert/zassert.c
+
+These include att.c, buf.c, gatt.c and keys.c of the host.
+extmod/zephyr_ble/att_wrapper.c
+extmod/zephyr_ble/bond_keys.c
+extmod/zephyr_ble/buf_wrapper.c
+extmod/zephyr_ble/gatt_wrapper.c
+
+The Bluetooth host.
+lib/zephyr/lib/net_buf/buf.c
+lib/zephyr/lib/net_buf/buf_simple.c
+lib/zephyr/lib/utils/hex.c
+lib/zephyr/lib/uuid/uuid.c
+lib/zephyr/subsys/bluetooth/common/addr.c
+lib/zephyr/subsys/bluetooth/common/bt_str.c
+lib/zephyr/subsys/bluetooth/common/hci_pkt.c
+lib/zephyr/subsys/bluetooth/common/rpa.c
+lib/zephyr/subsys/bluetooth/host/addr.c
+lib/zephyr/subsys/bluetooth/host/adv.c
+lib/zephyr/subsys/bluetooth/host/conn.c
+lib/zephyr/subsys/bluetooth/host/data.c
+lib/zephyr/subsys/bluetooth/host/ecc.c
+lib/zephyr/subsys/bluetooth/host/hci_common.c
+lib/zephyr/subsys/bluetooth/host/hci_core.c
+lib/zephyr/subsys/bluetooth/host/id.c
+lib/zephyr/subsys/bluetooth/host/l2cap.c
+lib/zephyr/subsys/bluetooth/host/scan.c
+lib/zephyr/subsys/bluetooth/host/smp.c
+lib/zephyr/subsys/bluetooth/host/uuid.c
+lib/zephyr/subsys/bluetooth/services/gap_svc.c
+
+Cryptography: the PSA functions that the host uses, on TinyCrypt.
+extmod/zephyr_ble/crypto/psa_tinycrypt.c
+lib/zephyr/subsys/bluetooth/crypto/bt_crypto.c
+lib/zephyr/subsys/bluetooth/crypto/bt_crypto_psa.c
+lib/mynewt-nimble/ext/tinycrypt/src/aes_encrypt.c
+lib/mynewt-nimble/ext/tinycrypt/src/cmac_mode.c
+lib/mynewt-nimble/ext/tinycrypt/src/ecc.c
+lib/mynewt-nimble/ext/tinycrypt/src/ecc_dh.c
+lib/mynewt-nimble/ext/tinycrypt/src/utils.c
