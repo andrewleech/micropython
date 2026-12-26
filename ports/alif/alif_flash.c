@@ -27,6 +27,7 @@
 #include "py/mphal.h"
 #include "py/runtime.h"
 #include "extmod/vfs.h"
+#include "shared/tinyusb/mp_usbd.h"
 #include "modalif.h"
 #include "ospi_flash.h"
 
@@ -93,6 +94,14 @@ static mp_int_t alif_flash_get_buffer(mp_obj_t self_in, mp_buffer_info_t *bufinf
     }
 }
 
+// Service USB during flash access. Don't use mp_event_handle_nowait() here, a scheduled
+// callback could re-enter the filesystem that called the flash functions.
+static void alif_flash_poll_usb(void) {
+    #if MICROPY_HW_ENABLE_USBDEV
+    mp_usbd_task_callback(NULL);
+    #endif
+}
+
 static mp_obj_t alif_flash_readblocks(size_t n_args, const mp_obj_t *args) {
     alif_flash_obj_t *self = MP_OBJ_TO_PTR(args[0]);
     uint32_t offset = mp_obj_get_int(args[1]) * MICROPY_HW_FLASH_BLOCK_SIZE_BYTES;
@@ -102,7 +111,7 @@ static mp_obj_t alif_flash_readblocks(size_t n_args, const mp_obj_t *args) {
         offset += mp_obj_get_int(args[3]);
     }
     int ret = ospi_flash_read(self->flash_base_addr + offset, bufinfo.len, bufinfo.buf);
-    mp_event_handle_nowait();
+    alif_flash_poll_usb();
     return MP_OBJ_NEW_SMALL_INT(ret);
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(alif_flash_readblocks_obj, 3, 4, alif_flash_readblocks);
@@ -117,7 +126,7 @@ static mp_obj_t alif_flash_writeblocks(size_t n_args, const mp_obj_t *args) {
         int32_t len = bufinfo.len;
         while (len > 0) {
             int ret = ospi_flash_erase_sector(addr);
-            mp_event_handle_nowait();
+            alif_flash_poll_usb();
             if (ret < 0) {
                 return MP_OBJ_NEW_SMALL_INT(ret);
             }
@@ -128,7 +137,7 @@ static mp_obj_t alif_flash_writeblocks(size_t n_args, const mp_obj_t *args) {
         offset += mp_obj_get_int(args[3]);
     }
     int ret = ospi_flash_write(self->flash_base_addr + offset, bufinfo.len, bufinfo.buf);
-    mp_event_handle_nowait();
+    alif_flash_poll_usb();
     return MP_OBJ_NEW_SMALL_INT(ret);
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(alif_flash_writeblocks_obj, 3, 4, alif_flash_writeblocks);
