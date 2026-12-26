@@ -1,0 +1,56 @@
+More sources for a build with the on-core controller of the nRF52, see sources.txt.
+
+This includes the controller's hci_driver.c.
+extmod/zephyr_ble/controller/hci_driver_wrapper.c
+
+Hardware support, in place of Zephyr's drivers.
+extmod/zephyr_ble/controller/clock.c
+extmod/zephyr_ble/controller/device.c
+extmod/zephyr_ble/controller/flash.c
+extmod/zephyr_ble/controller/irq.c
+
+The controller.
+lib/zephyr/subsys/bluetooth/controller/crypto/crypto.c
+lib/zephyr/subsys/bluetooth/controller/hci/hci.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ll_addr.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ll_feat.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ll_tx_pwr.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/lll_chan.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/lll_common.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/nordic/hal/nrf5/cntr.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/nordic/hal/nrf5/ecb.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/nordic/hal/nrf5/mayfly.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/nordic/hal/nrf5/radio/radio.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/nordic/hal/nrf5/ticker.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/nordic/hci/hci_vendor.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/nordic/lll/lll.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/nordic/lll/lll_adv.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/nordic/lll/lll_central.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/nordic/lll/lll_conn.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/nordic/lll/lll_peripheral.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/nordic/lll/lll_scan.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_adv.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_central.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_chan.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_conn.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_filter.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_llcp.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_llcp_cc.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_llcp_chmu.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_llcp_common.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_llcp_conn_upd.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_llcp_enc.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_llcp_local.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_llcp_past.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_llcp_pdu.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_llcp_remote.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_peripheral.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_scan.c
+lib/zephyr/subsys/bluetooth/controller/ll_sw/ull_tx_queue.c
+lib/zephyr/subsys/bluetooth/controller/ticker/ticker.c
+lib/zephyr/subsys/bluetooth/controller/util/dbuf.c
+lib/zephyr/subsys/bluetooth/controller/util/mayfly.c
+lib/zephyr/subsys/bluetooth/controller/util/mem.c
+lib/zephyr/subsys/bluetooth/controller/util/memq.c
+lib/zephyr/subsys/bluetooth/controller/util/util.c
