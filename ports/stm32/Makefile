@@ -162,6 +162,11 @@ else
 LD_ISR_DIR = boards/common_isr_rom
 endif
 
+# Zephyr BLE needs its own version of a file in LD_DIR, so search there first.
+ifeq ($(MICROPY_BLUETOOTH_ZEPHYR),1)
+LDFLAGS += -L boards/common_zephyr_ble
+endif
+
 LDFLAGS += -nostdlib -L $(LD_DIR) -L $(LD_ISR_DIR) $(addprefix -T,$(LD_FILES)) -Wl,-Map=$(@:.elf=.map) -Wl,--cref
 LDFLAGS += -Wl,--defsym=_estack_reserve=8
 LIBS += "$(shell $(CC) $(CFLAGS) -print-libgcc-file-name)"
@@ -504,6 +509,10 @@ endif
 ifeq ($(MICROPY_BLUETOOTH_BTSTACK),1)
 SRC_C += mpbtstackport.c
 MICROPY_BLUETOOTH_BTSTACK_H4 ?= 1
+endif
+
+ifeq ($(MICROPY_BLUETOOTH_ZEPHYR),1)
+SRC_C += mpzephyrport.c
 endif
 
 endif # MICROPY_PY_BLUETOOTH
