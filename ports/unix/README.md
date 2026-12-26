@@ -111,6 +111,31 @@ The executable will be built at `build-minimal/micropython`.
 Additional variants can be found in the `variants` sub-directory of the port,
 although these are mostly of interest to MicroPython maintainers.
 
+### Zephyr BLE variant
+
+The "zephyr_ble" variant provides the `bluetooth` module on Linux, using the
+Zephyr BLE host and one of the machine's own Bluetooth controllers:
+
+    $ cd ports/unix
+    $ make submodules VARIANT=zephyr_ble
+    $ make VARIANT=zephyr_ble
+    $ sudo setcap cap_net_raw,cap_net_admin+ep build-zephyr_ble/micropython
+
+The `setcap` is needed after every build, to run without being root. Set
+`MICROPYBTHCI=1` to use `hci1` instead of `hci0`.
+
+While BLE is active the controller is not available to BlueZ, and any existing
+connections are dropped. `bluetoothd` can be left running, it takes the controller
+back when BLE is deactivated or MicroPython exits. If MicroPython is killed or
+crashes then `bluetoothctl power on` may be needed.
+
+It can be used as an instance of the multi_bluetooth tests:
+
+    $ cd tests
+    $ ./run-multitests.py -t a0 -t exec:$PWD/../ports/unix/build-zephyr_ble/micropython multi_bluetooth/ble_*.py
+
+This variant does not have the `_thread` module.
+
 ### Standalone build
 
 By default, the "standard" variant uses `pkg-config` to link to the system's
