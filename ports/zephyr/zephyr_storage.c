@@ -178,6 +178,15 @@ MP_DEFINE_CONST_OBJ_TYPE(
 
 #ifdef CONFIG_FLASH_MAP
 
+#ifdef DT_PARTITION_ID
+#define FOREACH_MAPPED_PARTITION(fn) DT_FOREACH_STATUS_OKAY(zephyr_mapped_partition, fn)
+#else
+// In older Zephyr versions all partitions are children of a "fixed-partitions" node.
+#define FOREACH_MAPPED_PARTITION(fn)
+#define DT_PARTITION_ID DT_FIXED_PARTITION_ID
+#define DT_MTD_FROM_PARTITION DT_MTD_FROM_FIXED_PARTITION
+#endif
+
 #define FLASH_AREA_DEFINE_LABEL(part) CONCAT(MP_QSTR_, DT_STRING_TOKEN(part, label))
 #define FLASH_AREA_DEFINE_NB(part) CONCAT(MP_QSTR_, DT_PARTITION_ID(part))
 
@@ -218,7 +227,7 @@ const mp_obj_type_t zephyr_flash_area_type;
 // - children of a "fixed-partitions" node
 // - standalone "zephyr,mapped-partition" nodes
 DT_FOREACH_STATUS_OKAY(fixed_partitions, FOREACH_PARTITION_TUPLE)
-DT_FOREACH_STATUS_OKAY(zephyr_mapped_partition, FLASH_AREA_TUPLE)
+FOREACH_MAPPED_PARTITION(FLASH_AREA_TUPLE)
 
 typedef struct _zephyr_flash_area_obj_t {
     mp_obj_base_t base;
@@ -322,7 +331,7 @@ static MP_DEFINE_CONST_FUN_OBJ_3(zephyr_flash_area_ioctl_obj, zephyr_flash_area_
 static const mp_rom_map_elem_t zephyr_flash_areas_table[] = {
     /* Generate list of partition IDs from Zephyr Devicetree */
     DT_FOREACH_STATUS_OKAY(fixed_partitions, FOREACH_PARTITION)
-    DT_FOREACH_STATUS_OKAY(zephyr_mapped_partition, FLASH_AREA_DEFINE)
+    FOREACH_MAPPED_PARTITION(FLASH_AREA_DEFINE)
 };
 static MP_DEFINE_CONST_DICT(zephyr_flash_areas_dict, zephyr_flash_areas_table);
 
