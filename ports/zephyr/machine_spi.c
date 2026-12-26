@@ -40,6 +40,11 @@
 
 #if MICROPY_PY_MACHINE_SPI
 
+#ifndef SPI_OP_MODE_CONTROLLER
+// The name in older Zephyr versions.
+#define SPI_OP_MODE_CONTROLLER SPI_OP_MODE_MASTER
+#endif
+
 #define DEFAULT_SPI_BAUDRATE    (50000)
 #define DEFAULT_SPI_POLARITY    (0)
 #define DEFAULT_SPI_PHASE       (0)
