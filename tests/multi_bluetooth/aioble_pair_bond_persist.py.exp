@@ -1,0 +1,23 @@
+--- instance0 ---
+phase1_advertise
+phase1_connected
+phase1_disconnected
+encrypted: 1
+bonded: 1
+secrets_stored: True
+phase2_advertise
+phase2_connected
+phase2_disconnected
+encrypted: 1
+--- instance1 ---
+phase1_connect
+phase1_connected
+paired encrypted: 1 bonded: 1
+read: b'encrypted'
+phase1_disconnected
+secrets_stored: True
+phase2_connect
+phase2_connected
+paired encrypted: 1 bonded: 1
+read: b'bonded'
+phase2_disconnected
