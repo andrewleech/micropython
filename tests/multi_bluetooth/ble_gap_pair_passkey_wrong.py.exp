@@ -1,0 +1,20 @@
+--- instance0 ---
+gap_advertise
+_IRQ_CENTRAL_CONNECT
+_IRQ_PASSKEY_ACTION 3
+encrypted: False
+disconnected
+--- instance1 ---
+gap_connect
+_IRQ_PERIPHERAL_CONNECT
+_IRQ_GATTC_CHARACTERISTIC_RESULT UUID('00000000-1111-2222-3333-444444444444')
+_IRQ_GATTC_CHARACTERISTIC_DONE
+gattc_read
+read allowed: False
+gap_pair
+_IRQ_PASSKEY_ACTION 2
+gap_passkey
+encrypted: False
+gattc_read
+read allowed: False
+disconnected
