@@ -45,8 +45,10 @@
 #if MICROPY_BLUETOOTH_NIMBLE
 // For mp_bluetooth_nimble_hci_uart_wfi
 #include "nimble/nimble_npl.h"
+#elif MICROPY_BLUETOOTH_ZEPHYR
+extern void mp_bluetooth_zephyr_hci_uart_wfi(void);
 #else
-#error "STM32WB must use NimBLE."
+#error "STM32WB must use NimBLE or Zephyr BLE."
 #endif
 
 #if !MICROPY_PY_BLUETOOTH_USE_SYNC_EVENTS
@@ -664,6 +666,8 @@ void rfcore_ble_hci_cmd(size_t len, const uint8_t *src) {
             }
             #if MICROPY_PY_BLUETOOTH && MICROPY_BLUETOOTH_NIMBLE
             mp_bluetooth_nimble_hci_uart_wfi();
+            #elif MICROPY_PY_BLUETOOTH && MICROPY_BLUETOOTH_ZEPHYR
+            mp_bluetooth_zephyr_hci_uart_wfi();
             #endif
         }
 
