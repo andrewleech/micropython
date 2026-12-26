@@ -29,6 +29,27 @@
 
 #if MICROPY_HW_ENABLE_RNG
 
+#if MICROPY_BLUETOOTH_ZEPHYR
+
+// The Zephyr BLE port owns the RNG peripheral. The nRF5340 application core has
+// none, there it is a generator seeded by the network core.
+
+#include "py/mperrno.h"
+#include "py/runtime.h"
+#include "drivers/rng.h"
+
+int mp_bluetooth_zephyr_port_rand(void *buf, size_t len);
+
+uint32_t rng_generate_random_word(void) {
+    uint32_t retval;
+    if (mp_bluetooth_zephyr_port_rand(&retval, sizeof(retval)) != 0) {
+        mp_raise_OSError(MP_EIO);
+    }
+    return retval;
+}
+
+#else
+
 #include "nrf_rng.h"
 #include "drivers/rng.h"
 
@@ -75,5 +96,7 @@ uint32_t rng_generate_random_word(void) {
 
     return generate_hw_random();
 }
+
+#endif // MICROPY_BLUETOOTH_ZEPHYR
 
 #endif // MICROPY_HW_ENABLE_RNG

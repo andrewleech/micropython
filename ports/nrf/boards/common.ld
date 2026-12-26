@@ -48,6 +48,9 @@ SECTIONS
         *(.data)           /* .data sections */
         *(.data*)          /* .data* sections */
 
+        /* Empty without Zephyr BLE. */
+        INCLUDE iterable_sections.ld
+
         . = ALIGN(4);
         _edata = .;        /* define a global symbol at data end; used by startup code in order to initialise the .data section in RAM */
     } >RAM AT>FLASH_TEXT

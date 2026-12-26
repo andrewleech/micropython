@@ -60,6 +60,16 @@ void flash_write_byte(uint32_t address, uint8_t value);
 bool flash_write_bytes(uint32_t address, const uint8_t *src, uint32_t num_bytes);
 void flash_operation_finished(flash_state_t result);
 
+#elif MICROPY_BLUETOOTH_ZEPHYR_CONTROLLER
+
+// These are in extmod/zephyr_ble/controller/flash.c.
+bool flash_page_erase(uint32_t address);
+bool flash_write_bytes(uint32_t address, const uint8_t *src, uint32_t num_bytes);
+
+static inline void flash_write_byte(uint32_t address, uint8_t value) {
+    flash_write_bytes(address, &value, 1);
+}
+
 #else
 
 static inline bool flash_page_erase(uint32_t address) {

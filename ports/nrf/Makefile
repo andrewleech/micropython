@@ -84,6 +84,11 @@ include ../../extmod/extmod.mk
 
 GIT_SUBMODULES += lib/CMSIS_6 lib/nrfx lib/tinyusb
 
+ifeq ($(MICROPY_BLUETOOTH_ZEPHYR),1)
+# Include the shared Zephyr BLE build system
+include ../../extmod/zephyr_ble/zephyr_ble.mk
+endif
+
 MICROPY_VFS_FAT ?= 0
 
 CROSS_COMPILE ?= arm-none-eabi-
@@ -167,7 +172,7 @@ CFLAGS += -DNRF5_HAL_H='<$(MCU_VARIANT)_hal.h>'
 
 LDFLAGS += $(filter-out -fplugin%, $(CFLAGS)) -nostdlib
 LDFLAGS += -Xlinker -Map=$(@:.elf=.map)
-LDFLAGS += -mthumb -mabi=aapcs $(addprefix -T,$(LD_FILES)) -L boards/
+LDFLAGS += -mthumb -mabi=aapcs $(addprefix -T,$(LD_FILES)) -L boards/ -L $(TOP)/extmod/zephyr_ble
 
 ifneq ($(FS_SIZE),)
 LDFLAGS += -Wl,'--defsym=_fs_size=$(FS_SIZE)'
@@ -215,6 +220,13 @@ SRC_SHARED_C += $(addprefix shared/,\
 	tinyusb/mp_usbd_descriptor.c \
 	timeutils/timeutils.c \
 	)
+
+ifeq ($(MICROPY_BLUETOOTH_ZEPHYR),1)
+SRC_SHARED_C += shared/runtime/softtimer.c
+ifeq ($(MICROPY_BLUETOOTH_ZEPHYR_CONTROLLER),1)
+SRC_C += mpzephyrport_nrf.c
+endif
+endif
 
 ifeq ($(MICROPY_FATFS), 1)
 SRC_LIB_C += $(addprefix lib/,\
@@ -331,6 +343,12 @@ OBJ += $(addprefix $(BUILD)/, $(SRC_LIB_C:.c=.o))
 OBJ += $(addprefix $(BUILD)/, $(SRC_SHARED_C:.c=.o))
 OBJ += $(addprefix $(BUILD)/, $(TINYUSB_SRC_C:.c=.o))
 OBJ += $(GEN_PINS_SRC:.c=.o)
+
+# When BLE controller is active, it owns the RTC0 peripheral.
+# Rename the nrfx ISR handler, the controller has its own.
+ifeq ($(MICROPY_BLUETOOTH_ZEPHYR_CONTROLLER),1)
+$(BUILD)/lib/nrfx/drivers/src/nrfx_rtc.o: CFLAGS += -DRTC0_IRQHandler=RTC0_IRQHandler_nrfx
+endif
 
 $(BUILD)/$(OOFATFS_DIR)/ff.o: COPT += -Os
 $(filter $(PY_BUILD)/../extmod/vfs_fat_%.o, $(PY_O)): COPT += -Os
