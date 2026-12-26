@@ -1,0 +1,98 @@
+# This file is part of the MicroPython project, http://micropython.org/
+#
+# SPDX-License-Identifier: MIT
+#
+# The parts of Zephyr's Kconfig that the Bluetooth host and controller need,
+# without a Zephyr board, architecture or devicetree.
+# Paths are relative to the Zephyr directory.
+
+mainmenu "MicroPython Zephyr BLE"
+
+source "Kconfig.constants"
+
+# Zephyr defines these in its architecture and top level Kconfig.
+config LITTLE_ENDIAN
+	def_bool y
+
+config TOOLCHAIN_HAS_BUILTIN_FFS
+	def_bool y
+
+config ARCH_SUPPORT
+	def_bool y
+	select ATOMIC_OPERATIONS_BUILTIN
+	select BARRIER_OPERATIONS_BUILTIN
+
+config TICKLESS_CAPABLE
+	def_bool y
+
+# Zephyr sets these from the SoC and the devicetree.
+config SOC_NRF52840
+	bool "nRF52840, with the on-core Bluetooth controller"
+	select SOC_FAMILY_NORDIC_NRF
+	select SOC_COMPATIBLE_NRF
+	select SOC_COMPATIBLE_NRF52X
+	select HAS_HW_NRF_CCM_LFLEN_8BIT
+	select HAS_HW_NRF_RADIO_BLE_2M
+	select HAS_HW_NRF_RADIO_TX_PWR_HIGH
+	select DT_HAS_ZEPHYR_BT_HCI_LL_SW_SPLIT_ENABLED
+	select ENTROPY_HAS_DRIVER
+	select ARCH_HAS_DIRECT_INTERRUPTS
+	# The controller's semaphores and queues then call z_handle_obj_poll_events() for new data.
+	select POLL
+	select SOC_FLASH_NRF_RADIO_SYNC_TICKER
+
+config SOC_FAMILY_NORDIC_NRF
+	bool
+
+config SOC_COMPATIBLE_NRF
+	bool
+
+config SOC_COMPATIBLE_NRF52X
+	bool
+
+config HAS_HW_NRF_CCM_LFLEN_8BIT
+	bool
+
+config HAS_HW_NRF_RADIO_BLE_2M
+	bool
+
+config HAS_HW_NRF_RADIO_TX_PWR_HIGH
+	bool
+
+config DT_HAS_ZEPHYR_BT_HCI_LL_SW_SPLIT_ENABLED
+	bool
+
+config ENTROPY_HAS_DRIVER
+	bool
+
+# See controller/irq.h.
+config ARCH_HAS_DIRECT_INTERRUPTS
+	bool
+
+# From Zephyr's flash driver, see controller/flash.c.
+config SOC_FLASH_NRF_RADIO_SYNC_TICKER
+	bool
+
+# For one erase or write in steps of 2.3 s. A scan without pauses has priority over the flash
+# for up to two scan intervals.
+config SOC_FLASH_NRF_TIMEOUT_MULTIPLIER
+	int
+	default 5
+
+# Used by buf_wrapper.c.
+config BT_BUF_ACL_RX_COUNT
+	int "Number of ACL data buffers for the controller to use"
+	default 8
+	range 1 $(UINT8_MAX)
+
+# From the SEGGER RTT module, BT_DEBUG_MONITOR_RTT needs it as an int.
+config SEGGER_RTT_MAX_NUM_UP_BUFFERS
+	int
+
+source "kernel/Kconfig"
+source "lib/heap/Kconfig"
+source "lib/os/Kconfig.atomics"
+source "subsys/logging/Kconfig"
+source "subsys/debug/Kconfig"
+source "lib/net_buf/Kconfig"
+source "subsys/bluetooth/Kconfig"
