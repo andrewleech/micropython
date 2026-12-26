@@ -1,0 +1,28 @@
+--- instance0 ---
+central connected
+central disconnected
+central connected
+central disconnected
+--- instance1 ---
+central connected
+central disconnected
+--- instance2 ---
+read done True
+read True b'first'
+different handles True
+read done True
+read True b'first'
+read done True
+read True b'second'
+disconnected True
+read done True
+read True b'second'
+different handles True
+read done True
+read True b'second'
+read done True
+read True b'first'
+disconnected True
+read done True
+read True b'first'
+disconnected True

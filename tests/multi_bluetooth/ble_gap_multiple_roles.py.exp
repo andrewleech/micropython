@@ -1,0 +1,23 @@
+--- instance0 ---
+connected
+written b'to peripheral'
+--- instance1 ---
+cancelled
+central connected True
+peripheral connected True
+different handles True
+register EBUSY: True
+central b'from central'
+peripheral b'from peripheral'
+write 0
+write 0
+gap_disconnect True
+central disconnected True
+gap_disconnect False
+gap_disconnect True
+peripheral disconnected True
+registered
+--- instance2 ---
+connected
+b'both'
+written b'to central'

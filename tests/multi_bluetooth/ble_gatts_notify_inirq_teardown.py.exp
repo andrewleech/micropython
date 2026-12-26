@@ -1,0 +1,10 @@
+--- instance0 ---
+inactive: True
+inactive: True
+inactive: True
+reconnect ok
+--- instance1 ---
+gap_disconnect: True
+gap_disconnect: True
+gap_disconnect: True
+gap_disconnect: True

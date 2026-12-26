@@ -1,0 +1,12 @@
+--- instance0 ---
+append b'0123456789abcde000000123456789abcde000010123456789'
+append b''
+short b'0123456789'
+append b'new'
+--- instance1 ---
+same handles as server: True
+append [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+short 0
+append 0
+long True True 0
+long True True 0
