@@ -87,11 +87,13 @@ mp_obj_t nrf_flashbdev_writeblocks(size_t n_args, const mp_obj_t *args) {
     if (n_args == 4) {
         uint32_t offset = mp_obj_get_int(args[3]);
         address += offset;
-    } else {
-        flash_page_erase(address);
+    } else if (!flash_page_erase(address)) {
+        return MP_OBJ_NEW_SMALL_INT(-MP_EIO);
     }
 
-    flash_write_bytes(address, bufinfo.buf, bufinfo.len);
+    if (!flash_write_bytes(address, bufinfo.buf, bufinfo.len)) {
+        return MP_OBJ_NEW_SMALL_INT(-MP_EIO);
+    }
 
     return MP_OBJ_NEW_SMALL_INT(0);
 }
@@ -129,8 +131,7 @@ mp_obj_t nrf_flashbdev_ioctl(mp_obj_t self_in, mp_obj_t op_in, mp_obj_t arg_in) 
                 return MP_OBJ_NEW_SMALL_INT(-MP_EIO);
             }
 
-            flash_page_erase(address);
-            return MP_OBJ_NEW_SMALL_INT(0);
+            return MP_OBJ_NEW_SMALL_INT(flash_page_erase(address) ? 0 : -MP_EIO);
         }
 
         default:

@@ -79,20 +79,25 @@ void flash_write_byte(uint32_t address, uint8_t b) {
 
     while (1) {
         operation_init();
-        uint32_t result = sd_flash_write((uint32_t*)address_aligned, &value, 1);
-        if (operation_wait(result)) break;
+        uint32_t result = sd_flash_write((uint32_t *)address_aligned, &value, 1);
+        if (operation_wait(result)) {
+            break;
+        }
     }
 }
 
-void flash_page_erase(uint32_t pageaddr) {
+bool flash_page_erase(uint32_t pageaddr) {
     while (1) {
         operation_init();
         uint32_t result = sd_flash_page_erase(pageaddr / FLASH_PAGESIZE);
-        if (operation_wait(result)) break;
+        if (operation_wait(result)) {
+            break;
+        }
     }
+    return true;
 }
 
-void flash_write_bytes(uint32_t dst, const uint8_t *src, uint32_t num_bytes) {
+bool flash_write_bytes(uint32_t dst, const uint8_t *src, uint32_t num_bytes) {
     const uint8_t *src_end = src + num_bytes;
 
     // sd_flash_write does not accept unaligned addresses so we have to
@@ -110,10 +115,10 @@ void flash_write_bytes(uint32_t dst, const uint8_t *src, uint32_t num_bytes) {
     while (src_end - src >= 4) {
         uint8_t buf[4] __attribute__((aligned(4)));
         for (int i = 0; i < 4; i++) {
-            buf[i] = ((uint8_t*)src)[i];
+            buf[i] = ((uint8_t *)src)[i];
         }
         operation_init();
-        uint32_t result = sd_flash_write((uint32_t*)dst, (const uint32_t*)&buf, 1);
+        uint32_t result = sd_flash_write((uint32_t *)dst, (const uint32_t *)&buf, 1);
         if (operation_wait(result)) {
             // If it is successfully written, go to the next word.
             src += 4;
@@ -127,6 +132,7 @@ void flash_write_bytes(uint32_t dst, const uint8_t *src, uint32_t num_bytes) {
         dst++;
         src++;
     }
+    return true;
 }
 
 #endif // (MICROPY_HW_ENABLE_INTERNAL_FLASH_STORAGE || MICROPY_MBFS) && BLUETOOTH_SD
