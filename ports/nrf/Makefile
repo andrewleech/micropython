@@ -234,6 +234,8 @@ ifeq ($(MICROPY_BLUETOOTH_ZEPHYR),1)
 SRC_SHARED_C += shared/runtime/softtimer.c
 ifeq ($(MICROPY_BLUETOOTH_ZEPHYR_CONTROLLER),1)
 SRC_C += mpzephyrport_nrf.c
+else ifeq ($(MCU_VARIANT),nrf53)
+SRC_C += mpzephyrport_nrf53.c
 endif
 endif
 
