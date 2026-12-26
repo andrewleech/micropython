@@ -130,6 +130,10 @@
 #endif
 #define MICROPY_SCHEDULER_DEPTH                 (8)
 #define MICROPY_SCHEDULER_STATIC_NODES          (1)
+#if MICROPY_BLUETOOTH_ZEPHYR
+// The BLE poll can schedule its next run from thread level, which must wake a later WFE.
+#define MICROPY_SCHED_HOOK_SCHEDULED            __sev()
+#endif
 #ifndef MICROPY_USE_INTERNAL_ERRNO
 #define MICROPY_USE_INTERNAL_ERRNO              (1)
 #endif

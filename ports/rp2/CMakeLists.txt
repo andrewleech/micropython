@@ -412,6 +412,29 @@ if(MICROPY_BLUETOOTH_NIMBLE)
     list(APPEND MICROPY_INC_CORE ${NIMBLE_INCLUDE})
 endif()
 
+if(MICROPY_BLUETOOTH_ZEPHYR)
+    list(APPEND GIT_SUBMODULES lib/zephyr lib/mynewt-nimble) # nimble provides tinycrypt
+    if(NOT UPDATE_SUBMODULES AND NOT EXISTS ${MICROPY_DIR}/lib/zephyr/subsys/bluetooth/host/hci_core.c)
+        message(FATAL_ERROR " zephyr not initialized.\n Run 'make BOARD=${MICROPY_BOARD} submodules'")
+    endif()
+
+    list(APPEND MICROPY_SOURCE_PORT mpzephyrport_rp2.c)
+    target_compile_definitions(${MICROPY_TARGET} PRIVATE
+        MICROPY_PY_BLUETOOTH_ENABLE_L2CAP_CHANNELS=1
+        MICROPY_PY_THREAD=0 # the Zephyr BLE stack runs on one thread
+        PICO_MALLOC_PANIC=0 # a GATT service that doesn't fit in the C heap raises an exception
+    )
+    include(${MICROPY_DIR}/extmod/zephyr_ble/zephyr_ble.cmake)
+    target_link_libraries(${MICROPY_TARGET}
+        micropy_extmod_zephyr_ble
+        pico_cyw43_driver_headers # needed by cyw43_driver_picow, BTstack's transport also adds these
+    )
+
+    # The qstr and root pointer scan needs the same sources, options and include paths.
+    list(APPEND MICROPY_SOURCE_QSTR ${ZEPHYR_BLE_SOURCES_QSTR})
+    micropy_gather_target_properties(micropy_extmod_zephyr_ble)
+endif()
+
 # tinyusb helper
 target_include_directories(${MICROPY_TARGET} PRIVATE
     ${MICROPY_DIR}/shared/tinyusb/
@@ -715,6 +738,9 @@ if (NOT MICROPY_BOARD_LINKER_SCRIPT)
         pico_add_linker_script_override_path(${MICROPY_TARGET} ${CMAKE_CURRENT_LIST_DIR}/memmap_rp2350)
     endif()
     pico_add_linker_script_override_path(${MICROPY_TARGET} ${CMAKE_CURRENT_LIST_DIR}/memmap_rp2)
+    if(MICROPY_BLUETOOTH_ZEPHYR)
+        pico_add_linker_script_override_path(${MICROPY_TARGET} ${CMAKE_CURRENT_LIST_DIR}/memmap_zephyr_ble)
+    endif()
     set(MICROPY_BOARD_LINKER_SCRIPT ${CMAKE_CURRENT_LIST_DIR}/memmap_mp_rp2.ld)
 endif()
 
