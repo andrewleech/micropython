@@ -53,6 +53,9 @@
 #if defined(NRF5340_XXAA)
 #include "hal/nrf_cache.h"
 #include "hal/nrf_clock.h"
+#if MICROPY_PY_BLUETOOTH && MICROPY_BLUETOOTH_ZEPHYR
+#include "mpzephyrport_nrf53.h"
+#endif
 #endif
 #include "pin.h"
 #include "spi.h"
@@ -122,6 +125,9 @@ void MP_NORETURN _start(void) {
     nrf_cache_enable(NRF_CACHE);
     nrf_clock_hfclk_div_set(NRF_CLOCK, NRF_CLOCK_HFCLK_DIV_1);
     SystemCoreClockUpdate();
+    #if MICROPY_PY_BLUETOOTH && MICROPY_BLUETOOTH_ZEPHYR
+    mp_bluetooth_zephyr_nrf53_lfxo_start();
+    #endif
     #endif
 
     // Hook for a board to run code at start up, for example check if a

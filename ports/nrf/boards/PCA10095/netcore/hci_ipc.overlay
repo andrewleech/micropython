@@ -1,0 +1,50 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * nRF5340 network core: replace the default OpenAMP ipc0 with zephyr,ipc-icmsg.
+ * Shared RAM and IPC channels must match the application core transport.
+ */
+
+/delete-node/ &ipc0;
+/delete-node/ &sram0_shared;
+
+/ {
+	chosen {
+		/delete-property/ zephyr,ipc_shm;
+		/delete-property/ nordic,802154-spinel-ipc;
+		zephyr,bt-hci-ipc = &ipc0;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* Application core to network core. */
+		ipc_app_to_net: memory@20070000 {
+			reg = <0x20070000 0x8000>;
+		};
+
+		/* Network core to application core. */
+		ipc_net_to_app: memory@20078000 {
+			reg = <0x20078000 0x8000>;
+		};
+	};
+
+	ipc {
+		ipc0: ipc0 {
+			compatible = "zephyr,ipc-icmsg";
+			tx-region = <&ipc_net_to_app>;
+			rx-region = <&ipc_app_to_net>;
+			/* Channel 0: app signals net. Channel 1: net signals app. */
+			mboxes = <&mbox 0>, <&mbox 1>;
+			mbox-names = "rx", "tx";
+			status = "okay";
+		};
+	};
+};
+
+/* No console: the network core is not given any GPIO pins. */
+&uart0 {
+	status = "disabled";
+};
