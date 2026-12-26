@@ -105,3 +105,6 @@
 [submodule "lib/mm-halow-driver"]
 	path = lib/mm-halow-driver
 	url = https://github.com/micropython/mm-halow-driver.git
+[submodule "lib/zephyr"]
+	path = lib/zephyr
+	url = https://github.com/zephyrproject-rtos/zephyr.git
