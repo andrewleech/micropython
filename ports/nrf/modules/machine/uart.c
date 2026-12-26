@@ -360,9 +360,8 @@ static void mp_machine_uart_deinit(machine_uart_obj_t *self) {
 
 // Write a single character on the bus.  `data` is an integer to write.
 static void mp_machine_uart_writechar(machine_uart_obj_t *self, uint16_t data) {
-    nrfx_err_t err = uart_tx_char(self, data);
-    if (err != NRFX_SUCCESS) {
-        mp_hal_raise(err);
+    if (uart_tx_char(self, data) != NRFX_SUCCESS) {
+        mp_raise_OSError(MP_EIO);
     }
 }
 
@@ -493,9 +492,12 @@ static mp_uint_t mp_machine_uart_write(mp_obj_t self_in, const void *buf, mp_uin
         #else
         mp_uint_t chunk = remaining;
         #endif
-        nrfx_err_t err = nrfx_uart_tx(self->p_uart, buf, chunk);
-        if (err != NRFX_SUCCESS) {
-            *errcode = mp_hal_status_to_errno_table[err];
+        // The event hook can run a callback that also writes to this UART.
+        while (nrfx_uart_tx_in_progress(self->p_uart)) {
+            MICROPY_EVENT_POLL_HOOK;
+        }
+        if (nrfx_uart_tx(self->p_uart, buf, chunk) != NRFX_SUCCESS) {
+            *errcode = MP_EIO;
             return MP_STREAM_ERROR;
         }
         while (nrfx_uart_tx_in_progress(self->p_uart)) {
