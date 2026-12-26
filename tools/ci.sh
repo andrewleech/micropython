@@ -380,6 +380,7 @@ function ci_nrf_build {
     make ${MAKEOPTS} -C ports/nrf BOARD=MICROBIT USER_C_MODULES=../../examples/usercmodule
     make ${MAKEOPTS} -C ports/nrf BOARD=PCA10056 SD=s140
     make ${MAKEOPTS} -C ports/nrf BOARD=PCA10090
+    make ${MAKEOPTS} -C ports/nrf BOARD=PCA10095
 }
 
 ########################################################################################

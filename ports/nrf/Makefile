@@ -131,6 +131,8 @@ else ifeq ($(MCU_SUB_VARIANT),nrf52832)
 else ifeq ($(MCU_SUB_VARIANT),nrf52840)
 	SYSTEM_C_SRC += $(addprefix lib/nrfx/mdk/, system_nrf52840.c)
 	# Do not pass MCU_VARIANT_UPPER flag, as NRF52 defines NRF52832 only.
+else ifeq ($(MCU_SUB_VARIANT),nrf5340)
+	SYSTEM_C_SRC += $(addprefix lib/nrfx/mdk/, system_nrf5340_application.c)
 else ifeq ($(MCU_SUB_VARIANT),nrf9160)
         SYSTEM_C_SRC += $(addprefix lib/nrfx/mdk/, system_nrf9160.c)
         NRF_DEFINES += -D$(MCU_VARIANT_UPPER)
@@ -198,6 +200,13 @@ SRC_LIB_C += $(SRC_LIB_LIBM_SQRT_SW_C)
 
 endif
 
+ifeq ($(MCU_VARIANT), nrf53)
+
+SRC_LIB_C += $(SRC_LIB_LIBM_C)
+SRC_LIB_C += $(SRC_LIB_LIBM_SQRT_HW_C)
+
+endif
+
 ifeq ($(MCU_VARIANT), nrf91)
 
 SRC_LIB_C += $(SRC_LIB_LIBM_C)
@@ -255,6 +264,7 @@ SRC_NRFX += $(addprefix lib/nrfx/drivers/src/,\
 	nrfx_nvmc.c \
 	nrfx_power.c \
 	nrfx_clock.c \
+	nrfx_usbreg.c \
 	)
 
 SRC_NRFX += \
@@ -276,7 +286,7 @@ SRC_C += \
 	drivers/bluetooth/ble_uart.c \
 	$(wildcard $(BOARD_DIR)/*.c) \
 
-ifeq ($(MCU_SUB_VARIANT), nrf52840)
+ifneq ($(filter $(MCU_SUB_VARIANT), nrf52840 nrf5340),)
 # Add support for USB using TinyUSB.
 
 INC += -I../../lib/tinyusb/src

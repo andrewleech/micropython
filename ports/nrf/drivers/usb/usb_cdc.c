@@ -30,8 +30,11 @@
 #if MICROPY_HW_ENABLE_USBDEV && MICROPY_HW_USB_CDC
 
 #include "nrfx.h"
+#if defined(NRF5340_XXAA)
+#include "nrfx_usbreg.h"
+#else
 #include "nrfx_power.h"
-#include "nrfx_uart.h"
+#endif
 #include "py/ringbuf.h"
 #include "py/stream.h"
 #include "py/runtime.h"
@@ -49,9 +52,17 @@
 
 extern void tusb_hal_nrf_power_event(uint32_t event);
 
+#if defined(NRF5340_XXAA)
+static void usbreg_event_handler(nrfx_usbreg_evt_t event) {
+    // The nrfx_usbreg events have the same values that TinyUSB expects.
+    tusb_hal_nrf_power_event(event);
+}
+#endif
+
 static void board_init(void) {
     // Config clock source.
-#ifndef BLUETOOTH_SD
+    // On nRF53 the LF clock is already running, for the time ticks.
+#if !defined(BLUETOOTH_SD) && !defined(NRF5340_XXAA)
     NRF_CLOCK->LFCLKSRC = (uint32_t)((CLOCK_LFCLKSRC_SRC_Xtal << CLOCK_LFCLKSRC_SRC_Pos) & CLOCK_LFCLKSRC_SRC_Msk);
     NRF_CLOCK->TASKS_LFCLKSTART = 1UL;
 #endif
@@ -66,6 +77,22 @@ static void board_init(void) {
     NRFX_IRQ_PRIORITY_SET(USBD_IRQn, 2);
     #endif
 
+#if defined(NRF5340_XXAA)
+    const nrfx_usbreg_config_t config = {
+        .handler = usbreg_event_handler,
+        .irq_priority = 2,
+    };
+    nrfx_usbreg_init(&config);
+    nrfx_usbreg_enable();
+
+    nrfx_usbreg_state_t state = nrfx_usbreg_usbstatus_get();
+    if (state >= NRFX_USBREG_STATE_CONNECTED) {
+        tusb_hal_nrf_power_event(NRFX_USBREG_EVT_DETECTED);
+    }
+    if (state == NRFX_USBREG_STATE_READY) {
+        tusb_hal_nrf_power_event(NRFX_USBREG_EVT_READY);
+    }
+#else
     // USB power may already be ready at this time -> no event generated
     // We need to invoke the handler based on the status initially
     uint32_t usb_reg;
@@ -104,6 +131,7 @@ static void board_init(void) {
     if (usb_reg & POWER_USBREGSTATUS_OUTPUTRDY_Msk) {
         tusb_hal_nrf_power_event(NRFX_POWER_USB_EVT_READY);
     }
+#endif
 #endif
 }
 

@@ -102,8 +102,22 @@
 
 static uint32_t reset_cause;
 
+#if defined(NRF5340_XXAA)
+// The reset reason is in the RESET peripheral, with its own bit names.
+#define NRF_RESET_REASON            (NRF_RESET->RESETREAS)
+#define POWER_RESETREAS_RESETPIN_Msk RESET_RESETREAS_RESETPIN_Msk
+#define POWER_RESETREAS_DOG_Msk     (RESET_RESETREAS_DOG0_Msk | RESET_RESETREAS_DOG1_Msk)
+#define POWER_RESETREAS_SREQ_Msk    RESET_RESETREAS_SREQ_Msk
+#define POWER_RESETREAS_LOCKUP_Msk  RESET_RESETREAS_LOCKUP_Msk
+#define POWER_RESETREAS_OFF_Msk     RESET_RESETREAS_OFF_Msk
+#define POWER_RESETREAS_LPCOMP_Msk  RESET_RESETREAS_LPCOMP_Msk
+#define POWER_RESETREAS_DIF_Msk     RESET_RESETREAS_DIF_Msk
+#else
+#define NRF_RESET_REASON            (NRF_POWER->RESETREAS)
+#endif
+
 void machine_init(void) {
-    uint32_t state = NRF_POWER->RESETREAS;
+    uint32_t state = NRF_RESET_REASON;
     if (state & POWER_RESETREAS_RESETPIN_Msk) {
         reset_cause = PYB_RESET_HARD;
     } else if (state & POWER_RESETREAS_DOG_Msk) {
@@ -127,7 +141,11 @@ void machine_init(void) {
     }
 
     // clear reset reason
-    NRF_POWER->RESETREAS = (1 << reset_cause);
+    #if defined(NRF5340_XXAA)
+    NRF_RESET_REASON = state;
+    #else
+    NRF_RESET_REASON = (1 << reset_cause);
+    #endif
 }
 
 // machine.info([dump_alloc_table])

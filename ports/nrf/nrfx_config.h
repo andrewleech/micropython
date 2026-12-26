@@ -52,6 +52,8 @@
   #define GPIO_COUNT 2
 #elif NRF9160_XXAA
   #define GPIO_COUNT 1
+#elif defined(NRF5340_XXAA)
+  #define GPIO_COUNT 2
 #endif
 
 // nrfx v3 instance macros expect NRF_GPIOTE0 but nrf51/nrf52 MDK
@@ -71,6 +73,13 @@
 #define NRFX_POWER_DEFAULT_CONFIG_IRQ_PRIORITY 2
 #endif
 #define NRFX_SYSTICK_ENABLED 1
+#endif
+
+#if defined(NRF5340_XXAA)
+// USB power events come from the USBREGULATOR peripheral. TinyUSB needs the
+// clock driver headers.
+#define NRFX_CLOCK_ENABLED 1
+#define NRFX_USBREG_ENABLED 1
 #endif
 
 #define NRFX_GPIOTE_ENABLED 1
@@ -103,6 +112,9 @@
   #if NRF52840 || NRF52840_XXAA
   #define NRFX_UARTE1_ENABLED 1
   #endif
+#elif defined(NRF5340_XXAA)
+  #define NRFX_UARTE_ENABLED 1
+  #define NRFX_UARTE0_ENABLED 1
 #else
   #define NRFX_UARTE_ENABLED 1
   #define NRFX_UARTE0_ENABLED 1
@@ -169,14 +181,15 @@
 #define NRFX_SPI_MISO_PULL_CFG 1
 #define NRFX_SPIM_MISO_PULL_CFG 1
 
-#if MICROPY_PY_MACHINE_RTCOUNTER
+// RTC1 also provides the time ticks.
+#if MICROPY_PY_MACHINE_RTCOUNTER || MICROPY_PY_TIME_TICKS
   #define NRFX_RTC_ENABLED 1
 #else
   #define NRFX_RTC_ENABLED 0
 #endif
 #define NRFX_RTC0_ENABLED 1
 #define NRFX_RTC1_ENABLED 1
-#if !defined(NRF51) && !defined(NRF9160_XXAA)
+#if !defined(NRF51) && !defined(NRF9160_XXAA) && !defined(NRF5340_XXAA)
   #define NRFX_RTC2_ENABLED 1
 #else
   #define NRFX_RTC2_ENABLED 0
@@ -194,7 +207,7 @@
   #define NRFX_TIMER1_ENABLED 1
 #endif
 #define NRFX_TIMER2_ENABLED 1
-#if !defined(NRF51) && !defined(NRF9160_XXAA)
+#if !defined(NRF51) && !defined(NRF9160_XXAA) && !defined(NRF5340_XXAA)
   #define NRFX_TIMER3_ENABLED 1
   #define NRFX_TIMER4_ENABLED 1
 #else
@@ -352,6 +365,13 @@
 
 #define NRFX_GPIOTE1_ENABLED 1
 
+#endif
+
+#if defined(NRF5340_XXAA)
+// Take the secure peripheral name aliases (NRF_x to NRF_x_S), and the defaults
+// for options not set above, from the nrfx template.
+#define NRFX_CONFIG_H__
+#include <templates/nrfx_config_nrf5340_application.h>
 #endif
 
 #endif // NRFX_CONFIG_H

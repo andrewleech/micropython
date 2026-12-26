@@ -50,6 +50,10 @@
 #include "led.h"
 #include "uart.h"
 #include "nrf.h"
+#if defined(NRF5340_XXAA)
+#include "hal/nrf_cache.h"
+#include "hal/nrf_clock.h"
+#endif
 #include "pin.h"
 #include "spi.h"
 #include "i2c.h"
@@ -113,6 +117,13 @@ extern uint32_t _heap_start;
 extern uint32_t _heap_end;
 
 void MP_NORETURN _start(void) {
+    #if defined(NRF5340_XXAA) && !defined(NRF_TRUSTZONE_NONSECURE)
+    // Reset leaves the application core at 64MHz with its cache disabled.
+    nrf_cache_enable(NRF_CACHE);
+    nrf_clock_hfclk_div_set(NRF_CLOCK, NRF_CLOCK_HFCLK_DIV_1);
+    SystemCoreClockUpdate();
+    #endif
+
     // Hook for a board to run code at start up, for example check if a
     // bootloader should be entered instead of the main application.
     MICROPY_BOARD_STARTUP();

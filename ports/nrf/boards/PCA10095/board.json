@@ -1,0 +1,15 @@
+{
+    "deploy": [
+        "../deploy.md"
+    ],
+    "docs": "",
+    "features": [
+        "USB"
+    ],
+    "images": [],
+    "mcu": "nrf53",
+    "product": "pca10095",
+    "thumbnail": "",
+    "url": "https://www.nordicsemi.com/Products/Development-hardware/nRF5340-DK",
+    "vendor": "Nordic Semiconductor"
+}

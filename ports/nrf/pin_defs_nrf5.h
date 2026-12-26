@@ -57,7 +57,7 @@ enum {
     NRF_UART_Type *UART;
 //  NRF_SPI_Type  *SPIM;
 //  NRF_SPIS_Type *SPIS;
-#elif defined(NRF91_SERIES)
+#elif defined(NRF53_SERIES) || defined(NRF91_SERIES)
 #define PIN_DEFS_PORT_AF_UNION \
     NRF_UARTE_Type *UART;
 #endif
