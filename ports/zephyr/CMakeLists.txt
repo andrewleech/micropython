@@ -73,7 +73,6 @@ set(MICROPY_SOURCE_PORT
     machine_spi.c
     machine_pin.c
     machine_timer.c
-    modbluetooth_zephyr.c
     modsocket.c
     modzephyr.c
     modzsensor.c
@@ -89,6 +88,31 @@ set(MICROPY_SOURCE_PORT
     zephyr_pinctrl.c
 )
 list(TRANSFORM MICROPY_SOURCE_PORT PREPEND ${MICROPY_PORT_DIR}/)
+
+if(CONFIG_BT)
+    list(APPEND MICROPY_SOURCE_EXTMOD
+        ${MICROPY_DIR}/extmod/zephyr_ble/bond_keys.c
+        ${MICROPY_DIR}/extmod/zephyr_ble/modbluetooth_zephyr.c
+    )
+    # These use internal headers of the Bluetooth host.
+    list(APPEND MICROPY_INC_CORE ${ZEPHYR_BASE}/subsys/bluetooth)
+
+    # Replace these files of the host by files that include them.
+    set_source_files_properties(
+        ${ZEPHYR_BASE}/subsys/bluetooth/host/att.c
+        ${ZEPHYR_BASE}/subsys/bluetooth/host/gatt.c
+        ${ZEPHYR_BASE}/subsys/bluetooth/host/keys.c
+        TARGET_DIRECTORY subsys__bluetooth__host PROPERTIES HEADER_FILE_ONLY ON
+    )
+    target_sources(subsys__bluetooth__host PRIVATE
+        ${MICROPY_DIR}/extmod/zephyr_ble/att_wrapper.c
+        ${MICROPY_DIR}/extmod/zephyr_ble/gatt_wrapper.c
+    )
+    target_include_directories(subsys__bluetooth__host PRIVATE ${ZEPHYR_BASE}/subsys/bluetooth)
+
+    # Makes the host store bond keys. The value 0 leaves out Zephyr's settings.
+    zephyr_compile_definitions(CONFIG_BT_SETTINGS=0)
+endif()
 
 set(MICROPY_SOURCE_SHARED
     libc/printf.c

@@ -267,4 +267,50 @@ config MICROPY_ROM_TEXT_COMPRESSION
 
 endmenu # MicroPython Options
 
+# Defaults for the Bluetooth binding, extmod/zephyr_ble/modbluetooth_zephyr.c.
+
+configdefault BT_SMP
+	default y
+
+# BLE.config(le_secure) selects if legacy pairing is allowed.
+configdefault BT_SMP_SC_PAIR_ONLY
+	default n
+
+# Report a security error to the application, which decides if it wants to pair.
+configdefault BT_ATT_RETRY_ON_SEC_ERR
+	default n
+
+# The application also writes the CCCD of its peer and starts security by itself.
+configdefault BT_GATT_AUTO_RESUBSCRIBE
+	default n
+
+configdefault BT_GATT_AUTO_SEC_REQ
+	default n
+
+# Older Zephyr versions don't have this option, so it needs a type.
+config BT_GATT_AUTO_READ_CENTRAL_ADDR_RES
+	bool
+	default n
+
+# Peers can't change the name, as with the other Bluetooth stacks.
+configdefault BT_DEVICE_NAME_GATT_WRITABLE
+	default n
+
+# There is no API for the preferred connection parameters.
+configdefault BT_GAP_PERIPHERAL_PREF_PARAMS
+	default n
+
+configdefault BT_L2CAP_SEG_RECV
+	default y if BT_L2CAP_DYNAMIC_CHANNEL
+
+# Host threads call Python, so they need a thread state and space on their stacks.
+configdefault THREAD_CUSTOM_DATA
+	default y if BT
+
+configdefault BT_RX_STACK_SIZE
+	default 5120
+
+configdefault SYSTEM_WORKQUEUE_STACK_SIZE
+	default 5120 if BT
+
 source "Kconfig.zephyr"
