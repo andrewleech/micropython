@@ -96,6 +96,14 @@ Configuration
 
     - ``'mitm'``: Sets whether MITM-protection is required for pairing.
 
+      With the Zephyr stack, MITM-protection is requested for every pairing, also
+      when the remote device starts it, if ``'io'`` is set to anything other than
+      ``_IO_CAPABILITY_NO_INPUT_OUTPUT``. This option then sets whether a pairing
+      started by :meth:`gap_pair<BLE.gap_pair>` fails without it. MITM-protection
+      needs "LE Secure" pairing: a "Legacy Pairing" with a passkey encrypts the
+      connection, but does not count as authenticated. So with this option set,
+      ``gap_pair`` fails if the remote device only supports "Legacy Pairing".
+
     - ``'io'``: Sets the I/O capabilities of this device.
 
       Available options are::
@@ -105,6 +113,9 @@ Configuration
         _IO_CAPABILITY_KEYBOARD_ONLY = const(2)
         _IO_CAPABILITY_NO_INPUT_OUTPUT = const(3)
         _IO_CAPABILITY_KEYBOARD_DISPLAY = const(4)
+
+      With the Zephyr stack, set this before pairing. A connection keeps the
+      capabilities that were set when its first pairing started.
 
     - ``'le_secure'``: Sets whether "LE Secure" pairing is required. Default is
       false (i.e. allow "Legacy Pairing").
@@ -246,7 +257,8 @@ Event Handling
                 # Respond to a passkey request during pairing.
                 # See gap_passkey() for details.
                 # action will be an action that is compatible with the configured "io" config.
-                # passkey will be non-zero if action is "numeric comparison".
+                # passkey is the value to show if action is "numeric comparison", or, with the
+                # Zephyr stack, "display". Otherwise it is zero.
                 conn_handle, action, passkey = data
 
 
@@ -322,6 +334,9 @@ Broadcaster Role (Advertiser)
     to the previous call to ``gap_advertise`` will be reused. This allows a
     broadcaster to resume advertising with just ``gap_advertise(interval_us)``.
     To clear the advertising payload pass an empty ``bytes``, i.e. ``b''``.
+
+    With the Zephyr stack, *adv_data* and *resp_data* must be valid advertising
+    data of up to 31 bytes, otherwise ``OSError(EINVAL)`` is raised.
 
 
 Observer Role (Scanner)
@@ -444,7 +459,7 @@ writes from a client to a given characteristic, use
 .. method:: BLE.gatts_register_services(services_definition, /)
 
     Configures the server with the specified services, replacing any
-    existing services.
+    existing services. This raises ``OSError(EBUSY)`` if there is a connection.
 
     *services_definition* is a list of **services**, where each **service** is a
     two-element tuple containing a UUID and a list of **characteristics**.
@@ -602,6 +617,9 @@ device name from the device information service).
     When a value is available, the ``_IRQ_GATTC_READ_RESULT`` event will be
     raised. Additionally, the ``_IRQ_GATTC_READ_DONE`` will be raised.
 
+    A value that is longer than the MTU less one byte is truncated to that length.
+    Use :meth:`gattc_exchange_mtu<BLE.gattc_exchange_mtu>` to read longer values.
+
 .. method:: BLE.gattc_write(conn_handle, value_handle, data, mode=0, /)
 
     Issue a remote write to a connected server for the specified
@@ -751,8 +769,8 @@ Pairing and bonding
     To support bonding, an application must implement the ``_IRQ_GET_SECRET``
     and ``_IRQ_SET_SECRET`` events.
 
-    **Note:** This is currently only supported when using the NimBLE stack on
-    ESP32, STM32 and Unix.
+    **Note:** This is currently only supported when using the NimBLE stack (on
+    ESP32, STM32 and Unix) or the Zephyr stack.
 
 .. method:: BLE.gap_pair(conn_handle, /)
 
@@ -762,6 +780,14 @@ Pairing and bonding
     ``bond`` configuration options are set (via :meth:`config<BLE.config>`).
 
     On successful pairing, the ``_IRQ_ENCRYPTION_UPDATE`` event will be raised.
+
+    With the Zephyr stack, this event is also raised once if pairing fails, with the
+    state that the connection then has. If the connection is already secure enough
+    then the event is raised with the present state and no pairing is done. Raises
+    ``OSError(EALREADY)`` if pairing is already in progress.
+
+    With the Zephyr stack, a pairing that is not authenticated can't replace an
+    authenticated bond. Remove the bond with :meth:`gap_unpair<BLE.gap_unpair>` first.
 
 .. method:: BLE.gap_unpair([addr_type, addr, /])
 
@@ -787,7 +813,10 @@ Pairing and bonding
         * When the *action* is ``_PASSKEY_ACTION_INPUT``, then the application should
           prompt the user to enter the passkey that is shown on the remote device.
         * When the *action* is ``_PASSKEY_ACTION_DISPLAY``, then the application should
-          generate a random 6-digit passkey and show it to the user.
+          generate a random 6-digit passkey and show it to the user. With the Zephyr
+          stack, the passkey is provided in the ``_IRQ_PASSKEY_ACTION`` event instead
+          and the application should show that one. Calling this method is then
+          optional, and raises ``OSError(EINVAL)`` for any other passkey.
         * When the *action* is ``_PASSKEY_ACTION_NUMERIC_COMPARISON``, then the application
           should show the passkey that was provided in the ``_IRQ_PASSKEY_ACTION`` event
           and then respond with either ``0`` (cancel pairing), or ``1`` (accept pairing).
