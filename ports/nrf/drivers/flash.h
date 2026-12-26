@@ -27,6 +27,7 @@
 #ifndef __MICROPY_INCLUDED_LIB_FLASH_H__
 #define __MICROPY_INCLUDED_LIB_FLASH_H__
 
+#include <stdbool.h>
 #include "nrfx_nvmc.h"
 
 #if defined(NRF51)
@@ -44,6 +45,8 @@
 
 #define FLASH_IS_PAGE_ALIGNED(addr) (((uint32_t)(addr) & (FLASH_PAGESIZE - 1)) == 0)
 
+// The functions that return bool return false if the operation failed.
+
 #if BLUETOOTH_SD
 
 typedef enum {
@@ -52,16 +55,23 @@ typedef enum {
     FLASH_STATE_ERROR,
 } flash_state_t;
 
-void flash_page_erase(uint32_t address);
+bool flash_page_erase(uint32_t address);
 void flash_write_byte(uint32_t address, uint8_t value);
-void flash_write_bytes(uint32_t address, const uint8_t *src, uint32_t num_bytes);
+bool flash_write_bytes(uint32_t address, const uint8_t *src, uint32_t num_bytes);
 void flash_operation_finished(flash_state_t result);
 
 #else
 
-#define flash_page_erase nrfx_nvmc_page_erase
+static inline bool flash_page_erase(uint32_t address) {
+    return nrfx_nvmc_page_erase(address) == NRFX_SUCCESS;
+}
+
+static inline bool flash_write_bytes(uint32_t address, const uint8_t *src, uint32_t num_bytes) {
+    nrfx_nvmc_bytes_write(address, src, num_bytes);
+    return true;
+}
+
 #define flash_write_byte nrfx_nvmc_byte_write
-#define flash_write_bytes nrfx_nvmc_bytes_write
 
 #endif
 
