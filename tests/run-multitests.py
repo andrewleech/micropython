@@ -167,7 +167,7 @@ class PyInstanceSubProcess(PyInstance):
     def __init__(self, argv, env=None):
         self.argv = argv
         self.cwd = None
-        self.env = {n: v for n, v in (i.split("=") for i in env)} if env else None
+        self.env = {**os.environ, **dict(i.split("=", 1) for i in env)} if env else None
         self.popen = None
         self.finished = True
 
