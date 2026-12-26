@@ -1,0 +1,9 @@
+--- instance0 ---
+l2cap_connected
+channel_created
+write_complete 4096
+l2cap_disconnected
+--- instance1 ---
+l2cap_connected
+read_complete 4096
+data_verified 4096 4096

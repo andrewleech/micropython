@@ -1,0 +1,13 @@
+--- instance0 ---
+poll []
+non-blocking read None
+timeout True
+time True
+read True
+poll 1 True
+readinto 20 True
+non-blocking write True
+read b''
+write True
+--- instance1 ---
+received True

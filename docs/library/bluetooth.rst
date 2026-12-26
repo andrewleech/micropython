@@ -715,6 +715,29 @@ L2CAP connection-oriented-channels
     Until the receive buffer is empty, the remote device will not be granted
     more channel credits and will be unable to send any more data.
 
+.. method:: BLE.l2cap_channel(conn_handle, cid, /)
+
+    Returns a stream object for the connected channel with the specified
+    *conn_handle* and *cid*. Raises an ``OSError`` if there is no such channel.
+
+    The object has the methods ``read()``, ``readinto()``, ``write()`` and
+    ``close()``, can be used with :class:`select.poll`, and disconnects the channel
+    when it is used as a context manager. It also has the following methods:
+
+    - ``setblocking(flag)``: The default is blocking mode. In non-blocking mode a read
+      without data returns ``None``. A write sends as much as the channel accepts and
+      returns the number of bytes, or ``None`` if it can't send any.
+
+    - ``settimeout(value)``: Sets the time in seconds that a read waits for data before
+      it raises ``OSError(ETIMEDOUT)``. ``None`` is blocking mode, and ``0`` is
+      non-blocking mode. The timeout does not apply to writes.
+
+    A blocking write accepts data of any length, splits it into SDUs, and waits up to 30
+    seconds each time the channel is stalled.
+
+    When the channel is disconnected, a read returns the empty bytes object and a write
+    raises ``OSError(ENOTCONN)``.
+
 
 Pairing and bonding
 -------------------
