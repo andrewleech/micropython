@@ -1,0 +1,16 @@
+--- instance0 ---
+gap_advertise cycle 0
+_IRQ_CENTRAL_CONNECT
+_IRQ_CENTRAL_DISCONNECT
+gap_advertise cycle 1
+_IRQ_CENTRAL_CONNECT
+_IRQ_CENTRAL_DISCONNECT
+--- instance1 ---
+gap_connect cycle 0
+_IRQ_PERIPHERAL_CONNECT
+gap_disconnect: True
+_IRQ_PERIPHERAL_DISCONNECT
+gap_connect cycle 1
+_IRQ_PERIPHERAL_CONNECT
+gap_disconnect: True
+_IRQ_PERIPHERAL_DISCONNECT

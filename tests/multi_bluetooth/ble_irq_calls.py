@@ -89,7 +89,10 @@ class Central:
         ble.gap_connect(*BDADDR)
 
     def _ble_event_handler(self, event, data):
-        print(EVENT_NAMES[event])
+        # Don't print DESCRIPTOR_RESULT for each descriptor - count varies by stack.
+        # We only care that CCCD is found (printed below when matched).
+        if event != _IRQ_GATTC_DESCRIPTOR_RESULT:
+            print(EVENT_NAMES[event])
 
         if event == _IRQ_PERIPHERAL_CONNECT:
             conn_handle, _, _ = data
@@ -103,6 +106,7 @@ class Central:
             assert self._conn_handle == conn_handle
             self._conn_handle = None
             print("connection closed")
+            self.done = True
 
         elif event == _IRQ_GATTC_SERVICE_RESULT:
             _, first_handle, last_handle, uuid = data
@@ -161,7 +165,6 @@ class Central:
             if self._reads_remaining > 0:
                 ble.gattc_read(self._conn_handle, self._characteristic_handle)
             else:
-                self.done = True
                 ble.gap_disconnect(self._conn_handle)
 
 

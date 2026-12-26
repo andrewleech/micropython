@@ -1,0 +1,29 @@
+--- instance0 ---
+gap_advertise
+_IRQ_CENTRAL_CONNECT
+_IRQ_CENTRAL_DISCONNECT
+--- instance1 ---
+gap_connect
+_IRQ_PERIPHERAL_CONNECT
+discover all: 4 results, status 0
+UUID(0xa501) 0x12
+UUID('a5a5a5a5-0002-9999-1111-5a5a5a5a5a5a') 0x2
+UUID('a5a5a5a5-0001-9999-1111-5a5a5a5a5a5a') 0x1a
+UUID('a5a5a5a5-0002-9999-1111-5a5a5a5a5a5a') 0xa
+discover 16-bit: 1 results, status 0
+UUID(0xa501) 0x12
+same handles: True
+discover 128-bit: 1 results, status 0
+UUID('a5a5a5a5-0001-9999-1111-5a5a5a5a5a5a') 0x1a
+same handles: True
+discover shared: 2 results, status 0
+UUID('a5a5a5a5-0002-9999-1111-5a5a5a5a5a5a') 0x2
+UUID('a5a5a5a5-0002-9999-1111-5a5a5a5a5a5a') 0xa
+same handles: True
+discover missing 16-bit: 0 results, status 0
+same handles: True
+discover missing 128-bit: 0 results, status 0
+same handles: True
+gap_disconnect: True
+_IRQ_PERIPHERAL_DISCONNECT
+done events: 6

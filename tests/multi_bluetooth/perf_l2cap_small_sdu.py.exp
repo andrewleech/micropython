@@ -1,0 +1,10 @@
+--- instance0 ---
+sent 10/42
+sent 20/42
+sent 30/42
+sent 40/42
+--- instance1 ---
+recv 25%
+recv 50%
+recv 75%
+recv 100%

@@ -1,0 +1,73 @@
+--- instance0 ---
+registered: 14 14
+gap_advertise
+_IRQ_CENTRAL_CONNECT
+written: 0 b'central0'
+written: 1 b'central1'
+written: 2 b'central2'
+written: 3 b'central3'
+written: 4 b'central4'
+written: 5 b'central5'
+written: 6 b'central6'
+written: 7 b'central7'
+written: 8 b'central8'
+written: 9 b'central9'
+written: 10 b'central10'
+written: 11 b'central11'
+written: 12 b'central12'
+written: 13 b'central13'
+_IRQ_CENTRAL_DISCONNECT
+--- instance1 ---
+gap_connect
+_IRQ_PERIPHERAL_CONNECT
+discovered: 14
+UUID(0xa500) 0x1a
+UUID('a5a5a5a5-0001-9999-1111-5a5a5a5a5a5a') 0x1a
+UUID(0xa502) 0x1a
+UUID('a5a5a5a5-0003-9999-1111-5a5a5a5a5a5a') 0x1a
+UUID(0xa504) 0x1a
+UUID('a5a5a5a5-0005-9999-1111-5a5a5a5a5a5a') 0x1a
+UUID(0xa506) 0x1a
+UUID('a5a5a5a5-0007-9999-1111-5a5a5a5a5a5a') 0x1a
+UUID(0xa508) 0x1a
+UUID('a5a5a5a5-0009-9999-1111-5a5a5a5a5a5a') 0x1a
+UUID(0xa50a) 0x1a
+UUID('a5a5a5a5-000b-9999-1111-5a5a5a5a5a5a') 0x1a
+UUID(0xa50c) 0x1a
+UUID('a5a5a5a5-000d-9999-1111-5a5a5a5a5a5a') 0x1a
+read: 0 0 b'periph0'
+write: 0 0
+read: 1 0 b'periph1'
+write: 1 0
+read: 2 0 b'periph2'
+write: 2 0
+read: 3 0 b'periph3'
+write: 3 0
+read: 4 0 b'periph4'
+write: 4 0
+read: 5 0 b'periph5'
+write: 5 0
+read: 6 0 b'periph6'
+write: 6 0
+read: 7 0 b'periph7'
+write: 7 0
+read: 8 0 b'periph8'
+write: 8 0
+read: 9 0 b'periph9'
+write: 9 0
+read: 10 0 b'periph10'
+write: 10 0
+read: 11 0 b'periph11'
+write: 11 0
+read: 12 0 b'periph12'
+write: 12 0
+read: 13 0 b'periph13'
+write: 13 0
+subscribe: 0 0
+subscribe: 11 0
+subscribe: 13 0
+gap_disconnect: True
+_IRQ_PERIPHERAL_DISCONNECT
+notified: 0 b'notify0'
+notified: 11 b'notify11'
+notified: 13 b'notify13'
