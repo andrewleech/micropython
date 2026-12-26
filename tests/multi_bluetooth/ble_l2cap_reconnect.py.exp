@@ -1,0 +1,20 @@
+--- instance0 ---
+received b'channel0'
+received b'channel1'
+received b'channel2'
+received b'channel3'
+received b'channel4'
+--- instance1 ---
+rejected: True
+disconnected: 0
+connect in handler EALREADY: True
+disconnected: 0
+connect in handler EALREADY: True
+disconnected: 0
+connect in handler EALREADY: True
+disconnected: 0
+connect in handler EALREADY: True
+disconnected: 0
+connect in handler EALREADY: True
+write incomplete: True
+write ended: True
