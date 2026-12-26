@@ -21,9 +21,20 @@ SD_LOWER = $(shell echo $(SD) | tr '[:upper:]' '[:lower:]')
 
 include $(BOARD_DIR)/mpconfigboard.mk
 
+ifdef BOARD_VARIANT
+include $(BOARD_DIR)/mpconfigvariant_$(BOARD_VARIANT).mk
+ifneq ($(SD),)
+$(error BOARD_VARIANT and SD cannot be used together)
+endif
+endif
+
 ifeq ($(SD), )
+ifdef BOARD_VARIANT
+	BUILD ?= build-$(BOARD)-$(BOARD_VARIANT)
+else
 	# If the build directory is not given, make it reflect the board name.
 	BUILD ?= build-$(BOARD)
+endif
 	include ../../py/mkenv.mk
 else
 	# If the build directory is not given, make it reflect the board name.
